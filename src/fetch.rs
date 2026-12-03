@@ -396,14 +396,10 @@ impl Fetcher {
         }
         let value = match tokio::time::timeout(budget, self.fetch_profile_handle(author_id)).await {
             Ok(value) => value,
-            Err(_elapsed) => {
-                // If a caller-shortened deadline cut the lookup short, do not
-                // cache a 90s miss that would suppress later lookups.
-                if budget < PROFILE_LOOKUP_BUDGET {
-                    return None;
-                }
-                None
-            }
+            // If a caller-shortened deadline cut the lookup short, do not
+            // cache a 90s miss that would suppress later lookups.
+            Err(_elapsed) if budget < PROFILE_LOOKUP_BUDGET => return None,
+            Err(_elapsed) => None,
         };
         // Guests can't see most profiles; a guest miss says nothing about
         // what a cookie account would get, so don't let it shadow them.

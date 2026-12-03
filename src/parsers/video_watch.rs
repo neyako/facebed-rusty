@@ -288,13 +288,31 @@ fn direct_thumbnail_in_object(node: &Value) -> Option<String> {
     None
 }
 
+fn parse_timestamp_value(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+}
+
 fn direct_creation_time(node: &Value) -> Option<i64> {
     node.get("creation_time")
-        .and_then(|v| {
-            v.as_i64()
-                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        .and_then(parse_timestamp_value)
+        .or_else(|| {
+            let story = node.get("creation_story")?;
+            story
+                .get("creation_time")
+                .and_then(parse_timestamp_value)
+                .or_else(|| {
+                    story
+                        .pointer("/comet_sections/metadata")
+                        .and_then(Value::as_array)?
+                        .iter()
+                        .find_map(|entry| {
+                            entry
+                                .pointer("/story/creation_time")
+                                .and_then(parse_timestamp_value)
+                        })
+                })
         })
-        .or_else(|| node.get("creation_story").and_then(creation_time_in_node))
 }
 
 pub(crate) fn parse_page(post_path: &str, page: &FetchedPage) -> FacebedResult<ParsedPost> {
@@ -413,7 +431,14 @@ fn get_video_link(
     content_node: &Value,
     target_video_id: Option<&str>,
 ) -> Option<String> {
-    video_link_in_node(content_node)
+    direct_video_link(content_node)
+        .or_else(|| {
+            let id = target_video_id?;
+            blocks
+                .iter()
+                .find_map(|block| find_in_object_with_id(block, id, &direct_video_link))
+        })
+        .or_else(|| video_link_in_node(content_node))
         .or_else(|| video_link_in_target_blocks(blocks, target_video_id?))
         .or_else(|| blocks.iter().find_map(video_link_in_node))
 }
@@ -446,6 +471,17 @@ fn get_op_name(blocks: &[Value], content_node: &Value, video_id: &str) -> Option
 }
 
 fn get_op_owner(blocks: &[Value], content_node: &Value, video_id: &str) -> Option<Value> {
+    if let Some(owner) = direct_owner_in_object(content_node) {
+        return Some(owner);
+    }
+    if !video_id.is_empty() {
+        if let Some(owner) = blocks
+            .iter()
+            .find_map(|bloc| find_in_object_with_id(bloc, video_id, &direct_owner_in_object))
+        {
+            return Some(owner);
+        }
+    }
     if let Some(owner) = owner_in_node(content_node) {
         return Some(owner);
     }
@@ -737,14 +773,12 @@ mod tests {
     fn early_watch_stops_before_trailing_comments_and_ignores_decoy_recommendations() {
         use crate::parsers::fixtures::page;
         // Prepend a recommendation block whose OWN id is 999999 but that
-        // mentions the target id in a nested next-up reference; EarlyWatch must
-        // ignore it and wait for the real target objects.
+        // mentions the target id in a nested next-up reference, AND nest a
+        // second decoy recommendation inside the target content_node itself;
+        // both EarlyWatch and full parse_page must ignore both decoys.
         let decoy = "<script type=\"application/json\" data-content-len=\"99999\" data-sjs>{\"result\":{\"data\":{\"id\":\"999999\",\"next_video\":{\"id\":\"1510336304185822\"},\"owner\":{\"name\":\"Wrong Channel\"},\"creation_time\":1700000000,\"preferred_thumbnail\":{\"image\":{\"uri\":\"https://img.example/wrong.jpg\"}},\"videoDeliveryResponseFragment\":{\"videoDeliveryResponseResult\":{\"progressive_urls\":[{\"progressive_url\":\"https://video.example/wrong.mp4\"}]}},\"feedback\":{\"reaction_count\":{\"count\":5},\"total_comment_count\":1,\"comment_rendering_instance\":{},\"video_view_count_renderer\":{}}}}}</script>\n";
+        let nested_decoy = r#""recommended":{"id":"888888","owner":{"name":"Nested Wrong"},"creation_time":1600000000,"preferred_thumbnail":{"image":{"uri":"https://img.example/nested-wrong.jpg"}},"videoDeliveryResponseFragment":{"videoDeliveryResponseResult":{"progressive_urls":[{"progressive_url":"https://video.example/nested-wrong.mp4"}]}}},"#;
         let target_blocks = include_str!("fixtures/page_video.html")
-            .replace(
-                r#""data":{"feedback":{"#,
-                r#""data":{"id":"1510336304185822","feedback":{"#,
-            )
             .replace(
                 r#""preferred_thumbnail""#,
                 r#""id":"1510336304185822","preferred_thumbnail""#,
@@ -752,6 +786,10 @@ mod tests {
             .replace(
                 r#""media":{"creation_story""#,
                 r#""media":{"id":"1510336304185822","creation_story""#,
+            )
+            .replace(
+                r#""data":{"feedback":{"#,
+                &format!(r#""data":{{"id":"1510336304185822",{nested_decoy}"feedback":{{"#),
             );
         let trailing = "<script type=\"application/json\" data-content-len=\"99\" data-sjs>{\"comments\":[]}</script>\n";
         let html = target_blocks
