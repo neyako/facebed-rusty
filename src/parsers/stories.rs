@@ -216,13 +216,16 @@ fn find_story_bucket_and_node(blocks: &[Value]) -> Option<(Value, Value)> {
     find_story_bucket_and_node_for_story(blocks, None)
 }
 
-fn story_node_matches_media_id(node: &Value, media_id: &str) -> bool {
+fn story_node_matches_ids(node: &Value, expected_author: &str, expected_media: &str) -> bool {
     node.get("id")
-        .is_some_and(|id| crate::parsers::util::value_matches_id(id, media_id))
+        .is_some_and(|id| crate::parsers::util::value_matches_id(id, expected_media))
         || node
             .pointer("/story_card_info/permalink_info/uri")
             .and_then(Value::as_str)
-            .is_some_and(|uri| uri.contains(media_id))
+            .and_then(|uri| url::Url::parse(uri).ok())
+            .is_some_and(|parsed| {
+                story_ids_from_path(parsed.path()) == Some((expected_author, expected_media))
+            })
 }
 
 fn find_story_bucket_and_node_for_story(
@@ -244,7 +247,8 @@ fn find_story_bucket_and_node_for_story(
                     continue;
                 }
                 let Some(node) = edges.iter().filter_map(|e| e.get("node")).find(|n| {
-                    n.get("attachments").is_some() && story_node_matches_media_id(n, expected_media)
+                    n.get("attachments").is_some()
+                        && story_node_matches_ids(n, expected_author, expected_media)
                 }) else {
                     continue;
                 };
@@ -357,7 +361,7 @@ mod tests {
         let path = "stories/999/abc123";
         let ctx = crate::parsers::fixtures::ctx();
         let other_author = r#"<script type="application/json" data-content-len="200" data-sjs>{"owner":{"id":"111","name":"Tray User"},"unified_stories_with_notes":{"edges":[{"node":{"id":"abc123","creation_time":100,"attachments":[{"media":{"image":{"uri":"https://img.example/tray.jpg"}}}]}}]}}</script>"#;
-        let same_author_wrong_story = r#"<script type="application/json" data-content-len="250" data-sjs>{"owner":{"id":"999","name":"Target User"},"unified_stories_with_notes":{"edges":[{"node":{"id":"other999","creation_time":150,"attachments":[{"media":{"image":{"uri":"https://img.example/wrong-story.jpg"}}}]}}]}}</script>"#;
+        let same_author_wrong_story = r#"<script type="application/json" data-content-len="250" data-sjs>{"owner":{"id":"999","name":"Target User"},"unified_stories_with_notes":{"edges":[{"node":{"id":"abc1234","story_card_info":{"permalink_info":{"uri":"https://www.facebook.com/stories/999/abc1234/"}},"creation_time":150,"attachments":[{"media":{"image":{"uri":"https://img.example/wrong-story.jpg"}}}]}}]}}</script>"#;
         let target = r#"<script type="application/json" data-content-len="500" data-sjs>{"owner":{"id":"999","name":"Target User"},"unified_stories_with_notes":{"edges":[{"node":{"id":"abc123","creation_time":200,"attachments":[{"media":{"image":{"uri":"https://img.example/target.jpg"}}}]}}]}}</script>"#;
         let trailing = r#"<script type="application/json" data-content-len="50" data-sjs>{"extra":true}</script>"#;
         let html = format!(

@@ -764,7 +764,9 @@ fn optional_lookup_window(
     let caller_elapsed = caller_deadline.map_or(Duration::ZERO, |d| {
         DISCORD_RESPONSE_BUDGET.saturating_sub(d.saturating_duration_since(now))
     });
-    let elapsed = worker_started.elapsed().max(caller_elapsed);
+    let elapsed = now
+        .saturating_duration_since(worker_started)
+        .max(caller_elapsed);
     let remaining = effective_deadline.map(|d| d.saturating_duration_since(now));
     let allow_video_probe = elapsed < VIDEO_PROBE_SKIP_AFTER
         && remaining.is_none_or(|time| time > Duration::from_millis(850));

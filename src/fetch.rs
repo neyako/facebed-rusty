@@ -394,9 +394,17 @@ impl Fetcher {
         if budget.is_zero() {
             return None;
         }
-        let value = tokio::time::timeout(budget, self.fetch_profile_handle(author_id))
-            .await
-            .unwrap_or(None);
+        let value = match tokio::time::timeout(budget, self.fetch_profile_handle(author_id)).await {
+            Ok(value) => value,
+            Err(_elapsed) => {
+                // If a caller-shortened deadline cut the lookup short, do not
+                // cache a 90s miss that would suppress later lookups.
+                if budget < PROFILE_LOOKUP_BUDGET {
+                    return None;
+                }
+                None
+            }
+        };
         // Guests can't see most profiles; a guest miss says nothing about
         // what a cookie account would get, so don't let it shadow them.
         let guest = matches!(ACCOUNT_OVERRIDE.try_with(|index| *index), Ok(None));

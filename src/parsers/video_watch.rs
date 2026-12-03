@@ -131,23 +131,23 @@ fn parse_page_strict(post_path: &str, page: &FetchedPage, target_id: &str) -> Op
             })
         })?
         .clone();
-    let video_link = video_link_in_node(&content_node).or_else(|| {
+    let video_link = direct_video_link(&content_node).or_else(|| {
         blocks
             .iter()
             .find_map(|bloc| find_in_object_with_id(bloc, target_id, &direct_video_link))
     })?;
-    let owner = owner_in_node(&content_node).or_else(|| {
+    let owner = direct_owner_in_object(&content_node).or_else(|| {
         blocks
             .iter()
             .find_map(|bloc| find_in_object_with_id(bloc, target_id, &direct_owner_in_object))
     })?;
     let op_name = owner_name_from_candidate(&owner)?;
-    let date = creation_time_in_node(&content_node).or_else(|| {
+    let date = direct_creation_time(&content_node).or_else(|| {
         blocks
             .iter()
             .find_map(|bloc| find_in_object_with_id(bloc, target_id, &direct_creation_time))
     })?;
-    let thumbnail = thumbnail_in_node(&content_node).or_else(|| {
+    let thumbnail = direct_thumbnail_in_object(&content_node).or_else(|| {
         blocks
             .iter()
             .find_map(|bloc| find_in_object_with_id(bloc, target_id, &direct_thumbnail_in_object))
@@ -345,11 +345,28 @@ pub(crate) fn parse_page(post_path: &str, page: &FetchedPage) -> FacebedResult<P
         .unwrap_or(Value::Null);
     let top_reaction_ids =
         top_reactions_from_feedback(content_node.get("feedback").unwrap_or(&Value::Null));
-    let date = find_creation_time(&blocks).ok_or_else(|| {
-        FacebedError::parse_with("cannot find date", page.html.clone(), page.url.clone())
-    })?;
+    let date = direct_creation_time(&content_node)
+        .or_else(|| {
+            (!video_id.is_empty()).then(|| {
+                blocks
+                    .iter()
+                    .find_map(|bloc| find_in_object_with_id(bloc, &video_id, &direct_creation_time))
+            })?
+        })
+        .or_else(|| find_creation_time(&blocks))
+        .ok_or_else(|| {
+            FacebedError::parse_with("cannot find date", page.html.clone(), page.url.clone())
+        })?;
 
-    let thumbnail = thumbnail_in_node(&content_node)
+    let thumbnail = direct_thumbnail_in_object(&content_node)
+        .or_else(|| {
+            (!video_id.is_empty()).then(|| {
+                blocks.iter().find_map(|bloc| {
+                    find_in_object_with_id(bloc, &video_id, &direct_thumbnail_in_object)
+                })
+            })?
+        })
+        .or_else(|| thumbnail_in_node(&content_node))
         .or_else(|| thumbnail_in_target_blocks(&blocks, &video_id))
         .or_else(|| blocks.iter().find_map(thumbnail_in_node));
 
@@ -754,8 +771,15 @@ mod tests {
 
         assert!(stopped_at < html.len() - trailing.len());
         assert_eq!(early_post.author_name, "VTV24");
+        assert_eq!(early_post.author_name, full.author_name);
         assert!(early_post.video_links[0].contains("fbcdn.net"));
         assert_eq!(early_post.video_links, full.video_links);
+        assert!(early_post
+            .thumbnail
+            .as_deref()
+            .is_some_and(|t| t.contains("fbcdn.net")));
+        assert_eq!(early_post.thumbnail, full.thumbnail);
         assert_eq!(early_post.date, 1790340004);
+        assert_eq!(early_post.date, full.date);
     }
 }
