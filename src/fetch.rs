@@ -27,6 +27,11 @@ pub struct Fetcher {
     profile_cache: Mutex<TtlMap<Option<String>>>,
 }
 
+pub enum EarlyFetch<T> {
+    Early(T),
+    Full(FetchedPage),
+}
+
 pub struct FetchedPage {
     pub url: String,
     pub html: String,
@@ -167,7 +172,7 @@ impl Fetcher {
                 if attempt.previous().len() >= 10 {
                     attempt.error("too many redirects")
                 } else if leaves_share_link(attempt.previous(), attempt.url())
-                    || leaves_profile_link(attempt.previous().last(), attempt.url())
+                    || leaves_profile_link(attempt.previous(), attempt.url())
                 {
                     attempt.stop()
                 } else {
@@ -472,6 +477,53 @@ impl Fetcher {
     where
         F: FnMut(&[u8]) -> bool,
     {
+        let (url, body, early, deadline_cut) = self
+            .stream_until(post_path, cut_after, |bytes| {
+                should_stop(bytes).then_some(())
+            })
+            .await?;
+        let html = String::from_utf8_lossy(&body).into_owned();
+        FetchedPage::from_html(
+            url,
+            html,
+            post_path,
+            early.is_some() || deadline_cut,
+            deadline_cut,
+        )
+    }
+
+    /// Streaming fetch that lets the stop hook parse and return a completed
+    /// result directly (`EarlyFetch::Early(T)`), avoiding a second `from_html`
+    /// DOM parse on the prefix when stopping early. If the hook never returns
+    /// `Some`, reads to EOF and returns `EarlyFetch::Full(FetchedPage)`.
+    pub async fn fetch_until_with<T, F>(
+        &self,
+        post_path: &str,
+        cut_after: Option<Duration>,
+        try_stop: F,
+    ) -> FacebedResult<EarlyFetch<T>>
+    where
+        F: FnMut(&[u8]) -> Option<T>,
+    {
+        let (url, body, early, deadline_cut) =
+            self.stream_until(post_path, cut_after, try_stop).await?;
+        if let Some(done) = early {
+            return Ok(EarlyFetch::Early(done));
+        }
+        let html = String::from_utf8_lossy(&body).into_owned();
+        let page = FetchedPage::from_html(url, html, post_path, deadline_cut, deadline_cut)?;
+        Ok(EarlyFetch::Full(page))
+    }
+
+    async fn stream_until<T, F>(
+        &self,
+        post_path: &str,
+        cut_after: Option<Duration>,
+        mut try_stop: F,
+    ) -> FacebedResult<(String, Vec<u8>, Option<T>, bool)>
+    where
+        F: FnMut(&[u8]) -> Option<T>,
+    {
         let started = Instant::now();
         let url = facebook_fetch_url(post_path)?;
         let (req, account_label) = self.request_for(&url);
@@ -485,7 +537,7 @@ impl Fetcher {
             return Err(err);
         }
         let mut body = Vec::new();
-        let mut stopped_early = false;
+        let mut early: Option<T> = None;
         let mut deadline_cut = false;
         let read_started = Instant::now();
         loop {
@@ -509,8 +561,8 @@ impl Fetcher {
             match next? {
                 Some(chunk) => {
                     body.extend_from_slice(&chunk);
-                    if should_stop(&body) {
-                        stopped_early = true;
+                    if let Some(done) = try_stop(&body) {
+                        early = Some(done);
                         break;
                     }
                 }
@@ -518,24 +570,28 @@ impl Fetcher {
             }
         }
         let read_ms = read_started.elapsed().as_millis();
-        let html = String::from_utf8_lossy(&body).into_owned();
         if deadline_cut {
             tracing::warn!(
                 path = %post_path,
                 account = %account_label,
-                len = html.len(),
+                len = body.len(),
                 read_ms,
                 "partial stream deadline exceeded (cut)"
             );
         }
-        tracing::debug!(path = %post_path, account = %account_label, status = %status, final_url = %final_url, len = html.len(), partial = stopped_early || deadline_cut, response_ms, read_ms, total_ms = started.elapsed().as_millis(), "fetch done");
-        FetchedPage::from_html(
-            url,
-            html,
-            post_path,
-            stopped_early || deadline_cut,
-            deadline_cut,
-        )
+        tracing::debug!(
+            path = %post_path,
+            account = %account_label,
+            status = %status,
+            final_url = %final_url,
+            len = body.len(),
+            partial = early.is_some() || deadline_cut,
+            response_ms,
+            read_ms,
+            total_ms = started.elapsed().as_millis(),
+            "fetch done"
+        );
+        Ok((url, body, early, deadline_cut))
     }
 
     /// GET `url` as the attempt's identity: the account in [`ACCOUNT_OVERRIDE`]
@@ -612,7 +668,7 @@ async fn resolve_share_link_public(
         }
     }
 
-    resolve_share_link_body(fetcher, path, None).await
+    resolve_share_link_body(fetcher, path, None, is_share_v).await
 }
 
 fn is_share_v_path(path: &str) -> bool {
@@ -642,6 +698,14 @@ fn share_resolution_usable(resolved: &ResolvedShare) -> bool {
 
 fn is_group_landing_target(path: &str) -> bool {
     let parsed = Url::parse(&ensure_absolute(path)).ok();
+    if let Some(url) = parsed.as_ref() {
+        if url
+            .query_pairs()
+            .any(|(k, v)| k == "multi_permalinks" && !v.is_empty())
+        {
+            return false;
+        }
+    }
     let path = parsed
         .as_ref()
         .map(|u| u.path().trim_matches('/'))
@@ -669,7 +733,7 @@ async fn resolve_share_link_with_accounts(
             }
         }
 
-        match resolve_share_link_body(fetcher, path, Some(account_index)).await {
+        match resolve_share_link_body(fetcher, path, Some(account_index), is_share_v).await {
             Ok(resolved) if share_resolution_usable(&resolved) => {
                 tracing::debug!(account = %label, resolved = %resolved.path, "resolved share link with account body");
                 return Some(resolved);
@@ -693,23 +757,43 @@ async fn resolve_share_link_body(
     fetcher: &Fetcher,
     path: &str,
     account_index: Option<usize>,
+    is_share_v: bool,
 ) -> FacebedResult<ResolvedShare> {
     let started = Instant::now();
     let url = ensure_absolute(path);
-    let mut req = fetcher.client().get(&url);
-    for (k, v) in HEADERS {
-        req = req.header(*k, *v);
+    let build_get = |target: &str| {
+        let mut req = fetcher.client().get(target);
+        for (k, v) in HEADERS {
+            req = req.header(*k, *v);
+        }
+        attach_share_identity(
+            fetcher,
+            req,
+            account_index,
+            "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
+        )
+    };
+    let mut resp = build_get(&url).send().await?;
+    let mut status = resp.status();
+    let mut stopped_redirect = redirect_target(&resp);
+    // When HEAD fell back to body resolution because the stopped redirect
+    // wasn't usable (e.g. a group landing or non-post /share/v/ target),
+    // follow that validated Facebook target so we can read canonical/og:url
+    // from `<head>`.
+    if let Some(target) = stopped_redirect.as_deref() {
+        let usable =
+            facebook_path_from_url(target).is_some_and(|p| head_target_usable(&p, is_share_v));
+        let host_ok = Url::parse(target)
+            .ok()
+            .and_then(|u| u.host_str().map(is_facebook_page_host))
+            .unwrap_or(false);
+        if !usable && host_ok {
+            resp = build_get(target).send().await?;
+            status = resp.status();
+            stopped_redirect = redirect_target(&resp);
+        }
     }
-    req = attach_share_identity(
-        fetcher,
-        req,
-        account_index,
-        "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
-    );
-    let mut resp = req.send().await?;
     let response_ms = started.elapsed().as_millis();
-    let status = resp.status();
-    let stopped_redirect = redirect_target(&resp);
     let final_url = stopped_redirect
         .clone()
         .unwrap_or_else(|| resp.url().to_string());
@@ -817,8 +901,9 @@ async fn resolve_share_link_head(
 }
 
 /// Redirect policy test: the hop that leaves a `/share/` link for the post it
-/// points at. Resolution only needs that `Location`; following it would make
-/// Facebook render the whole post page (+90-300ms) just to be thrown away.
+/// points at. Only applies to requests that originated at `/share/`. Resolution
+/// only needs that `Location`; following it would make Facebook render the
+/// whole post page (+90-300ms) just to be thrown away.
 ///
 /// Exception: `/share/r/` and `/share/v/` frequently hop through `/story.php`
 /// before redirecting to `/reel/<id>/` or `/watch`. Follow that intermediate
@@ -836,25 +921,31 @@ fn leaves_share_link(previous: &[Url], to: &Url) -> bool {
         url.host_str().is_some_and(is_facebook_page_host)
             && url.path().trim_end_matches('/') == "/story.php"
     };
-    let Some(from) = previous.last() else {
+    let (Some(first), Some(from)) = (previous.first(), previous.last()) else {
         return false;
     };
+    if !is_share(first) {
+        return false;
+    }
     if is_share(from) && !is_share(to) {
         return !(is_share_video_or_reel(from) && is_story_php(to));
     }
-    is_story_php(from) && previous.first().is_some_and(is_share_video_or_reel) && !is_story_php(to)
+    is_story_php(from) && is_share_video_or_reel(first) && !is_story_php(to)
 }
 
 /// Redirect policy test: the hop that leaves `/profile.php` for the account's
-/// vanity handle URL. [`Fetcher::fetch_profile_handle`] only needs `Location`;
-/// following it makes Facebook render the whole profile page (+300-500ms),
-/// often blowing `PROFILE_LOOKUP_BUDGET` just to read the final URL.
-fn leaves_profile_link(from: Option<&Url>, to: &Url) -> bool {
+/// vanity handle URL. Only applies to requests that originated at
+/// `/profile.php` so `/me -> /profile.php -> /<vanity>` cookie health checks
+/// and content redirects still follow through.
+fn leaves_profile_link(previous: &[Url], to: &Url) -> bool {
     let is_profile = |url: &Url| {
         url.host_str().is_some_and(is_facebook_page_host)
             && url.path().trim_end_matches('/') == "/profile.php"
     };
-    from.is_some_and(is_profile) && !is_profile(to)
+    let (Some(first), Some(from)) = (previous.first(), previous.last()) else {
+        return false;
+    };
+    is_profile(first) && is_profile(from) && !is_profile(to)
 }
 
 /// Read at most `SHARE_BODY_HEAD_CAP` bytes from a share-resolution response,
@@ -961,21 +1052,20 @@ pub(crate) fn profile_handle_from_url(raw: &str) -> Option<String> {
         .path_segments()?
         .filter(|segment| !segment.is_empty());
     let handle = segments.next()?;
+    let lower = handle.to_ascii_lowercase();
     if segments.next().is_some()
+        || lower.ends_with(".php")
         || matches!(
-            handle,
+            lower.as_str(),
             "checkpoint"
                 | "groups"
                 | "help"
                 | "login"
                 | "me"
-                | "photo.php"
-                | "profile.php"
                 | "recover"
                 | "reel"
                 | "settings"
                 | "share"
-                | "story.php"
                 | "watch"
         )
     {
@@ -1297,6 +1387,14 @@ mod tests {
             profile_handle_from_url("https://www.facebook.com/login/"),
             None
         );
+        assert_eq!(
+            profile_handle_from_url("https://www.facebook.com/login.php?next=x"),
+            None
+        );
+        assert_eq!(
+            profile_handle_from_url("https://www.facebook.com/checkpoint.php"),
+            None
+        );
         assert_eq!(profile_handle_from_url("https://example.com/alice"), None);
     }
 
@@ -1389,23 +1487,26 @@ mod tests {
     #[test]
     fn redirects_stop_only_where_a_profile_link_exits() {
         let url = |s: &str| url::Url::parse(s).unwrap();
+        let me = url("https://www.facebook.com/me");
         let profile = url("https://www.facebook.com/profile.php?id=100069776410903");
         let vanity = url("https://www.facebook.com/tintucvtv24/");
 
-        assert!(leaves_profile_link(Some(&profile), &vanity));
+        assert!(leaves_profile_link(std::slice::from_ref(&profile), &vanity));
         assert!(!leaves_profile_link(
-            Some(&profile),
+            std::slice::from_ref(&profile),
             &url("https://m.facebook.com/profile.php?id=100069776410903")
         ));
+        // /me -> /profile.php -> /vanity (cookie health check) must keep following.
+        assert!(!leaves_profile_link(&[me, profile.clone()], &vanity));
         assert!(!leaves_profile_link(
-            Some(&vanity),
+            std::slice::from_ref(&vanity),
             &url("https://www.facebook.com/login/")
         ));
         assert!(!leaves_profile_link(
-            Some(&url("https://evil.example/profile.php?id=1")),
+            &[url("https://evil.example/profile.php?id=1")],
             &vanity
         ));
-        assert!(!leaves_profile_link(None, &vanity));
+        assert!(!leaves_profile_link(&[], &vanity));
     }
 
     #[test]
@@ -1439,6 +1540,9 @@ mod tests {
         assert!(is_group_landing_target("groups/sportsbook6vn/"));
         assert!(!is_group_landing_target(
             "groups/sportsbook6vn/permalink/1351950440127367/"
+        ));
+        assert!(!is_group_landing_target(
+            "groups/sportsbook6vn/?multi_permalinks=1351950440127367"
         ));
     }
 

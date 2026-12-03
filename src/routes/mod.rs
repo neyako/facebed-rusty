@@ -441,6 +441,27 @@ impl PostRequest<'_> {
     }
 }
 
+/// Removes a singleflight entry when its worker exits (normally or via panic),
+/// so a failed task can never leave a dead receiver wedged in the map.
+pub(super) struct PendingGuard<V> {
+    map: Arc<std::sync::Mutex<HashMap<String, V>>>,
+    key: String,
+}
+
+impl<V> PendingGuard<V> {
+    pub(super) fn new(map: Arc<std::sync::Mutex<HashMap<String, V>>>, key: String) -> Self {
+        Self { map, key }
+    }
+}
+
+impl<V> Drop for PendingGuard<V> {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.map.lock() {
+            pending.remove(&self.key);
+        }
+    }
+}
+
 enum EmbedJoin {
     Cached(String),
     Inflight(tokio::sync::watch::Receiver<Option<PendingEmbed>>),
@@ -472,16 +493,18 @@ fn start_embed_scrape(state: &AppState, request: PostRequest<'_>) -> Result<Embe
     let path = request.path.to_owned();
     let kind = request.kind;
     let activity_origin = request.activity_origin.map(str::to_owned);
-    let process_started = crate::fetch::RESPONSE_DEADLINE
-        .try_with(|deadline| *deadline - DISCORD_RESPONSE_BUDGET)
-        .unwrap_or_else(|_| Instant::now());
-    let deadline = process_started + DISCORD_RESPONSE_BUDGET;
 
     tokio::spawn(async move {
         let _permit = permit;
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let _guard = PendingGuard::new(state.pending_embeds.clone(), cache_key.clone());
+        // Give the shared worker a full budget from admission so a caller that
+        // already spent seconds on share resolution cannot starve a fresh
+        // direct request coalesced onto the same scrape. Each caller still
+        // enforces its own remaining budget via `process_with_deadline`.
+        let started = Instant::now();
+        let deadline = started + DISCORD_RESPONSE_BUDGET;
         let outcome = tokio::time::timeout(
-            remaining,
+            DISCORD_RESPONSE_BUDGET,
             crate::fetch::RESPONSE_DEADLINE.scope(deadline, async {
                 let (mut post, lookup_author_id, winner) =
                     match scrape_with_accounts_raw(&state, &path, kind).await {
@@ -505,7 +528,7 @@ fn start_embed_scrape(state: &AppState, request: PostRequest<'_>) -> Result<Embe
                     lookup_author_id.as_deref(),
                     winner,
                     req,
-                    process_started.elapsed(),
+                    started.elapsed(),
                 )
                 .await;
                 if let Ok(mut cache) = state.embed_cache.lock() {
@@ -526,7 +549,7 @@ fn start_embed_scrape(state: &AppState, request: PostRequest<'_>) -> Result<Embe
                     path = %path,
                     kind = ?kind,
                     render_ms = render_started.elapsed().as_millis(),
-                    total_ms = process_started.elapsed().as_millis(),
+                    total_ms = started.elapsed().as_millis(),
                     "embed rendered"
                 );
                 PendingEmbed {
@@ -548,9 +571,6 @@ fn start_embed_scrape(state: &AppState, request: PostRequest<'_>) -> Result<Embe
             }
         });
         let _ = tx.send(Some(outcome));
-        if let Ok(mut pending) = state.pending_embeds.lock() {
-            pending.remove(&cache_key);
-        }
     });
 
     Ok(EmbedJoin::Inflight(rx))
@@ -647,43 +667,53 @@ async fn run_parser(
     path: &str,
     kind: ParserKind,
 ) -> Result<(ParsedPost, Option<String>), FacebedError> {
-    if matches!(kind, ParserKind::JsonPost) {
-        return JsonPostParser.process_draft(&state.ctx, path).await;
-    }
-    let post = match kind {
-        ParserKind::JsonPost => unreachable!(),
-        ParserKind::SinglePhoto => SinglePhotoParser.process(&state.ctx, path).await,
-        ParserKind::Photocom => PhotocomParser.process(&state.ctx, path).await,
-        ParserKind::Reels => ReelsParser.process(&state.ctx, path).await,
-        ParserKind::Watch => VideoWatchParser.process(&state.ctx, path).await,
-        ParserKind::Stories => StoriesParser.process(&state.ctx, path).await,
-        ParserKind::Comment => {
-            match CommentParser.process(&state.ctx, path).await {
-                Err(FacebedError::NoData(reason)) => {
-                    // Comment absent from SSR HTML — embed the underlying post
-                    // instead of erroring with C.
-                    let stripped = strip_comment_id(path);
-                    let Some(fallback) = select_kind(&stripped) else {
-                        return Err(FacebedError::no_data(reason));
-                    };
-                    debug!(
-                        path = %stripped,
-                        kind = ?fallback,
-                        %reason,
-                        "comment not found; falling back to post embed"
-                    );
-                    return Box::pin(run_parser(state, &stripped, fallback)).await;
-                }
-                other => other,
+    let with_lookup = |post: ParsedPost| {
+        let lookup_id = post
+            .author_handle
+            .is_none()
+            .then(|| post.author_id.clone())
+            .flatten();
+        (post, lookup_id)
+    };
+    match kind {
+        ParserKind::JsonPost => JsonPostParser.process_draft(&state.ctx, path).await,
+        ParserKind::SinglePhoto => SinglePhotoParser
+            .process(&state.ctx, path)
+            .await
+            .map(with_lookup),
+        ParserKind::Photocom => PhotocomParser
+            .process(&state.ctx, path)
+            .await
+            .map(with_lookup),
+        ParserKind::Reels => ReelsParser.process(&state.ctx, path).await.map(with_lookup),
+        ParserKind::Watch => VideoWatchParser
+            .process(&state.ctx, path)
+            .await
+            .map(with_lookup),
+        ParserKind::Stories => StoriesParser
+            .process(&state.ctx, path)
+            .await
+            .map(with_lookup),
+        ParserKind::Comment => match CommentParser.process(&state.ctx, path).await {
+            Ok(post) => Ok(with_lookup(post)),
+            Err(FacebedError::NoData(reason)) => {
+                // Comment absent from SSR HTML — embed the underlying post
+                // instead of erroring with C.
+                let stripped = strip_comment_id(path);
+                let Some(fallback) = select_kind(&stripped) else {
+                    return Err(FacebedError::no_data(reason));
+                };
+                debug!(
+                    path = %stripped,
+                    kind = ?fallback,
+                    %reason,
+                    "comment not found; falling back to post embed"
+                );
+                Box::pin(run_parser(state, &stripped, fallback)).await
             }
-        }
-    }?;
-    let lookup_id = post
-        .author_handle
-        .is_none()
-        .then(|| post.author_id.clone())
-        .flatten();
-    Ok((post, lookup_id))
+            Err(e) => Err(e),
+        },
+    }
 }
 
 /// Discord's media proxy refuses to inline videos larger than ~25 MB, leaving
@@ -1160,6 +1190,18 @@ mod tests {
             activity_origin: Some("https://facebed.example"),
         };
         assert!(start_embed_scrape(&state, other).is_err());
+    }
+
+    #[test]
+    fn pending_guard_cleans_up_on_unwind() {
+        let map = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        map.lock().unwrap().insert("k".to_owned(), 1u8);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = PendingGuard::new(map.clone(), "k".to_owned());
+            panic!("simulated worker panic");
+        }));
+        assert!(result.is_err());
+        assert!(!map.lock().unwrap().contains_key("k"));
     }
 
     #[test]

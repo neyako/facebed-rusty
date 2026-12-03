@@ -4,7 +4,7 @@ use crate::jq;
 use crate::parsers::util::{
     contains_bytes, interaction_counts_with_reaction_ids, JsonBlockScanner, Story,
 };
-use crate::parsers::{banned_post, ParsedPost, Parser, ParserCtx};
+use crate::parsers::{banned_post, ParsedPost, ParserCtx};
 use crate::url_clean::{self, ensure_absolute};
 use regex::Regex;
 use serde_json::Value;
@@ -79,18 +79,6 @@ impl JsonPostParser {
             parse_page(ctx, post_path, post_id.as_deref(), &page)?
         };
         Ok((draft.post, draft.unresolved_author_id))
-    }
-}
-
-impl Parser for JsonPostParser {
-    async fn process(&self, ctx: &ParserCtx, post_path: &str) -> FacebedResult<ParsedPost> {
-        let (mut post, unresolved_author_id) = self.process_draft(ctx, post_path).await?;
-        if let Some(author_id) = unresolved_author_id {
-            if let Some(handle) = ctx.fetcher.resolve_profile_handle(&author_id).await {
-                post.author_handle = Some(handle);
-            }
-        }
-        Ok(post)
     }
 }
 

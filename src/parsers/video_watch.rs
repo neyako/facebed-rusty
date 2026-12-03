@@ -1,5 +1,5 @@
 use crate::error::{FacebedError, FacebedResult};
-use crate::fetch::{get_json_blocks, FetchedPage};
+use crate::fetch::{get_json_blocks, EarlyFetch, FetchedPage};
 use crate::jq;
 use crate::parsers::util::{
     author_avatar_in_node, author_handle_in_node, author_id_in_node, contains_bytes, human_format,
@@ -22,22 +22,22 @@ static WATCH_FEED_RE: LazyLock<Regex> =
 impl Parser for VideoWatchParser {
     async fn process(&self, ctx: &ParserCtx, post_path: &str) -> FacebedResult<ParsedPost> {
         let mut early = EarlyWatch::new(post_path);
-        let page = ctx
+        match ctx
             .fetcher
-            .fetch_until(post_path, None, |bytes| early.try_complete(bytes))
-            .await?;
-        match early.post {
-            Some(post) => Ok(post),
-            None => parse_page(post_path, &page),
+            .fetch_until_with(post_path, None, |bytes| early.try_complete(bytes))
+            .await?
+        {
+            EarlyFetch::Early(post) => Ok(post),
+            EarlyFetch::Full(page) => parse_page(post_path, &page),
         }
     }
 }
 
 /// Zero-refetch early stop for `/watch` and `<page>/videos/<id>` pages.
-/// Stops only once all three required pieces (content node, video delivery,
-/// creation_time) — plus the requested video id when known — have arrived and
-/// `parse_page` succeeds with thumbnail and reaction count filled. Otherwise
-/// reads to EOF like a plain fetch.
+/// Only stops early when the requested video id is known and every extracted
+/// piece (content node, video delivery, owner, thumbnail, creation_time) is
+/// bound to that id — never via generic fallbacks that could match an earlier
+/// recommended video. Otherwise reads to EOF like a plain fetch.
 struct EarlyWatch<'a> {
     post_path: &'a str,
     target_video_id: Option<String>,
@@ -45,37 +45,30 @@ struct EarlyWatch<'a> {
     has_content: bool,
     has_media: bool,
     has_date: bool,
-    has_target_id: bool,
     tries_left: u8,
-    post: Option<ParsedPost>,
 }
 
 impl<'a> EarlyWatch<'a> {
     const MAX_TRIES: u8 = 6;
 
     fn new(post_path: &'a str) -> Self {
-        let target_video_id = target_video_id(post_path);
-        let has_target_id = target_video_id.is_none();
         Self {
             post_path,
-            target_video_id,
+            target_video_id: target_video_id(post_path),
             scanner: JsonBlockScanner::default(),
             has_content: false,
             has_media: false,
             has_date: false,
-            has_target_id,
             tries_left: Self::MAX_TRIES,
-            post: None,
         }
     }
 
-    fn try_complete(&mut self, prefix: &[u8]) -> bool {
+    fn try_complete(&mut self, prefix: &[u8]) -> Option<ParsedPost> {
+        let target_id = self.target_video_id.as_deref()?;
         let mut saw_relevant = false;
-        let target_id = self.target_video_id.as_deref();
         self.scanner.drain_completed_blocks(prefix, |block| {
-            let mentions_target = target_id.is_some_and(|id| contains_bytes(block, id.as_bytes()));
-            if mentions_target {
-                self.has_target_id = true;
+            if !contains_bytes(block, target_id.as_bytes()) {
+                return;
             }
             let content = contains_bytes(block, b"comment_rendering_instance")
                 && contains_bytes(block, b"video_view_count_renderer");
@@ -92,7 +85,7 @@ impl<'a> EarlyWatch<'a> {
             if date {
                 self.has_date = true;
             }
-            if content || media || date || mentions_target {
+            if content || media || date {
                 saw_relevant = true;
             }
         });
@@ -100,28 +93,92 @@ impl<'a> EarlyWatch<'a> {
             || !self.has_content
             || !self.has_media
             || !self.has_date
-            || !self.has_target_id
             || self.tries_left == 0
         {
-            return false;
+            return None;
         }
         self.tries_left -= 1;
         let html = String::from_utf8_lossy(prefix).into_owned();
         let url = ensure_absolute(self.post_path);
         let parsed = FetchedPage::from_html(url, html, self.post_path, true, false)
-            .and_then(|page| parse_page(self.post_path, &page));
-        match parsed {
-            Ok(post) if watch_complete(&post) => {
-                self.post = Some(post);
-                true
-            }
-            _ => false,
-        }
+            .ok()
+            .and_then(|page| parse_page_strict(self.post_path, &page, target_id));
+        parsed.filter(watch_complete)
     }
 }
 
 fn watch_complete(post: &ParsedPost) -> bool {
     post.date != 0 && post.thumbnail.is_some() && post.likes != "null"
+}
+
+/// Target-bound parse used by [`EarlyWatch`]: every field must come from
+/// `content_node` or a block mentioning `target_id` (no generic fallbacks), so
+/// a recommended feed video streaming earlier can never trigger early stop.
+fn parse_page_strict(post_path: &str, page: &FetchedPage, target_id: &str) -> Option<ParsedPost> {
+    let blocks = get_json_blocks(page.document(), true);
+    let content_node = blocks
+        .iter()
+        .find_map(|bloc| {
+            result_data(bloc).filter(|data| {
+                block_mentions_id(data, target_id)
+                    && jq::has(
+                        data,
+                        &["comment_rendering_instance", "video_view_count_renderer"],
+                    )
+            })
+        })?
+        .clone();
+    let video_link = video_link_in_node(&content_node)
+        .or_else(|| video_link_in_target_blocks(&blocks, target_id))?;
+    let owner = owner_in_node(&content_node).or_else(|| {
+        blocks
+            .iter()
+            .filter(|bloc| block_mentions_id(bloc, target_id))
+            .find_map(owner_in_node)
+    })?;
+    let op_name = owner_name_from_candidate(&owner)?;
+    let date = creation_time_in_node(&content_node).or_else(|| {
+        blocks
+            .iter()
+            .filter(|bloc| block_mentions_id(bloc, target_id))
+            .find_map(creation_time_in_node)
+    })?;
+    let thumbnail = thumbnail_in_node(&content_node)
+        .or_else(|| thumbnail_in_target_blocks(&blocks, target_id))?;
+    let text = content_node
+        .pointer("/title/text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let likes = content_node
+        .pointer("/feedback/reaction_count/count")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let cmts = content_node
+        .pointer("/feedback/total_comment_count")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let top_reaction_ids =
+        top_reactions_from_feedback(content_node.get("feedback").unwrap_or(&Value::Null));
+
+    Some(ParsedPost {
+        author_name: op_name,
+        author_id: author_id_in_node(&owner),
+        author_handle: author_handle_in_node(&owner),
+        author_avatar_url: author_avatar_in_node(&owner),
+        context: None,
+        text,
+        allow_discord_markdown: false,
+        image_links: Vec::new(),
+        url: ensure_absolute(post_path),
+        date,
+        likes: human_format(&likes),
+        top_reaction_ids,
+        comments: human_format(&cmts),
+        shares: "null".into(),
+        video_links: vec![video_link],
+        thumbnail: Some(thumbnail),
+    })
 }
 
 pub(crate) fn parse_page(post_path: &str, page: &FetchedPage) -> FacebedResult<ParsedPost> {
@@ -380,16 +437,14 @@ fn result_data(block: &Value) -> Option<&Value> {
     jq::first(block, "result")?.get("data")
 }
 
+fn creation_time_in_node(node: &Value) -> Option<i64> {
+    let v = jq::first(node, "creation_time")?;
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+}
+
 fn find_creation_time(blocks: &[Value]) -> Option<i64> {
-    for bloc in blocks {
-        if jq::has(bloc, &["creation_time"]) {
-            let v = jq::first(bloc, "creation_time")?;
-            return v
-                .as_i64()
-                .or_else(|| v.as_str().and_then(|s| s.parse().ok()));
-        }
-    }
-    None
+    blocks.iter().find_map(creation_time_in_node)
 }
 
 #[cfg(test)]
@@ -529,23 +584,45 @@ mod tests {
     }
 
     #[test]
-    fn early_watch_stops_before_trailing_comments() {
+    fn early_watch_stops_before_trailing_comments_and_ignores_decoy_recommendations() {
         use crate::parsers::fixtures::page;
-        let mut html = include_str!("fixtures/page_video.html").replace(
-            r#""video_view_count_renderer":{}"#,
-            r#""id":"1510336304185822","video_view_count_renderer":{}"#,
-        );
+        // Inject target id into the fixture blocks (the minimized fixture pruned
+        // redundant id fields), prepend a route seed + unrelated decoy video,
+        // and append trailing comments.
+        let seed = "<script type=\"application/json\" data-content-len=\"40\" data-sjs>{\"route\":{\"id\":\"1510336304185822\"}}</script>\n";
+        let decoy = "<script type=\"application/json\" data-content-len=\"99999\" data-sjs>{\"result\":{\"data\":{\"id\":\"999999\",\"owner\":{\"name\":\"Wrong Channel\"},\"creation_time\":1700000000,\"preferred_thumbnail\":{\"image\":{\"uri\":\"https://img.example/wrong.jpg\"}},\"videoDeliveryResponseFragment\":{\"videoDeliveryResponseResult\":{\"progressive_urls\":[{\"progressive_url\":\"https://video.example/wrong.mp4\"}]}},\"feedback\":{\"reaction_count\":{\"count\":5},\"total_comment_count\":1,\"comment_rendering_instance\":{},\"video_view_count_renderer\":{}}}}}</script>\n";
+        let target_blocks = include_str!("fixtures/page_video.html")
+            .replace(
+                r#""video_view_count_renderer":{}"#,
+                r#""id":"1510336304185822","video_view_count_renderer":{}"#,
+            )
+            .replace(
+                r#""preferred_thumbnail""#,
+                r#""id":"1510336304185822","preferred_thumbnail""#,
+            )
+            .replace(
+                r#""creation_time":1790340004"#,
+                r#""id":"1510336304185822","creation_time":1790340004"#,
+            );
         let trailing = "<script type=\"application/json\" data-content-len=\"99\" data-sjs>{\"comments\":[]}</script>\n";
-        html = html.replace("</body>", &format!("{trailing}</body>"));
+        let html = target_blocks
+            .replace("<body>\n", &format!("<body>\n{seed}{decoy}"))
+            .replace("</body>", &format!("{trailing}</body>"));
         let path = "tintucvtv24/videos/1510336304185822/";
         let full = super::parse_page(path, &page(html.clone(), path).unwrap()).unwrap();
 
         let mut early = super::EarlyWatch::new(path);
-        let stopped_at = (1..=html.len())
-            .find(|&len| early.try_complete(&html.as_bytes()[..len]))
-            .expect("complete watch page must stop before trailing blocks");
+        let (stopped_at, early_post) = (1..=html.len())
+            .find_map(|len| {
+                early
+                    .try_complete(&html.as_bytes()[..len])
+                    .map(|post| (len, post))
+            })
+            .expect("target-bound watch page must stop before trailing blocks");
 
         assert!(stopped_at < html.len() - trailing.len());
-        assert_eq!(format!("{:?}", early.post.unwrap()), format!("{full:?}"));
+        assert_eq!(early_post.author_name, "VTV24");
+        assert_eq!(early_post.video_links, full.video_links);
+        assert_eq!(early_post.date, 1790340004);
     }
 }

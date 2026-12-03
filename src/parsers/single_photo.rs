@@ -1,5 +1,5 @@
 use crate::error::{FacebedError, FacebedResult};
-use crate::fetch::{get_json_blocks, FetchedPage};
+use crate::fetch::{get_json_blocks, EarlyFetch, FetchedPage};
 use crate::jq;
 use crate::parsers::util::{
     author_avatar_in_node, author_handle_in_node, author_id_in_node, b64_decode_ascii,
@@ -14,28 +14,27 @@ pub struct SinglePhotoParser;
 impl Parser for SinglePhotoParser {
     async fn process(&self, ctx: &ParserCtx, post_path: &str) -> FacebedResult<ParsedPost> {
         let mut early = EarlySinglePhoto::new(post_path);
-        let page = ctx
+        match ctx
             .fetcher
-            .fetch_until(post_path, None, |bytes| early.try_complete(bytes))
-            .await?;
-        match early.post {
-            Some(post) => Ok(post),
-            None => parse_page(post_path, &page),
+            .fetch_until_with(post_path, None, |bytes| early.try_complete(bytes))
+            .await?
+        {
+            EarlyFetch::Early(post) => Ok(post),
+            EarlyFetch::Full(page) => parse_page(post_path, &page),
         }
     }
 }
 
 /// Zero-refetch early stop for `/photo` and `/photo.php` pages. Stops once the
-/// content, interaction, and `prefetch_uris_v2` blocks have all streamed and
-/// `parse_page` succeeds.
+/// content block and the combined UFI + `prefetch_uris_v2` block have streamed
+/// and `parse_page` succeeds (requiring `prefetch_uris_v2` in the UFI block
+/// avoids stopping early on an unrelated small preload block).
 struct EarlySinglePhoto<'a> {
     post_path: &'a str,
     scanner: JsonBlockScanner,
     has_content: bool,
-    has_interactions: bool,
-    has_image: bool,
+    has_interactions_and_image: bool,
     tries_left: u8,
-    post: Option<ParsedPost>,
 }
 
 impl<'a> EarlySinglePhoto<'a> {
@@ -46,53 +45,42 @@ impl<'a> EarlySinglePhoto<'a> {
             post_path,
             scanner: JsonBlockScanner::default(),
             has_content: false,
-            has_interactions: false,
-            has_image: false,
+            has_interactions_and_image: false,
             tries_left: Self::MAX_TRIES,
-            post: None,
         }
     }
 
-    fn try_complete(&mut self, prefix: &[u8]) -> bool {
+    fn try_complete(&mut self, prefix: &[u8]) -> Option<ParsedPost> {
         let mut saw_relevant = false;
         self.scanner.drain_completed_blocks(prefix, |block| {
             let content = contains_bytes(block, b"message_preferred_body")
                 && contains_bytes(block, b"container_story");
-            let interactions = contains_bytes(block, b"comet_ufi_summary_and_actions_renderer");
-            let image = contains_bytes(block, b"prefetch_uris_v2");
+            let interactions_and_image =
+                contains_bytes(block, b"comet_ufi_summary_and_actions_renderer")
+                    && contains_bytes(block, b"prefetch_uris_v2");
             if content {
                 self.has_content = true;
             }
-            if interactions {
-                self.has_interactions = true;
+            if interactions_and_image {
+                self.has_interactions_and_image = true;
             }
-            if image {
-                self.has_image = true;
-            }
-            if content || interactions || image {
+            if content || interactions_and_image {
                 saw_relevant = true;
             }
         });
         if !saw_relevant
             || !self.has_content
-            || !self.has_interactions
-            || !self.has_image
+            || !self.has_interactions_and_image
             || self.tries_left == 0
         {
-            return false;
+            return None;
         }
         self.tries_left -= 1;
         let html = String::from_utf8_lossy(prefix).into_owned();
         let url = ensure_absolute(self.post_path);
-        match FetchedPage::from_html(url, html, self.post_path, true, false)
+        FetchedPage::from_html(url, html, self.post_path, true, false)
             .and_then(|page| parse_page(self.post_path, &page))
-        {
-            Ok(post) => {
-                self.post = Some(post);
-                true
-            }
-            Err(_) => false,
-        }
+            .ok()
     }
 }
 
@@ -368,11 +356,15 @@ mod tests {
         let full = super::parse_page(path, &page(html.clone(), path).unwrap()).unwrap();
 
         let mut early = super::EarlySinglePhoto::new(path);
-        let stopped_at = (1..=html.len())
-            .find(|&len| early.try_complete(&html.as_bytes()[..len]))
+        let (stopped_at, early_post) = (1..=html.len())
+            .find_map(|len| {
+                early
+                    .try_complete(&html.as_bytes()[..len])
+                    .map(|post| (len, post))
+            })
             .expect("complete single photo must stop before trailing blocks");
 
         assert!(stopped_at < html.len() - trailing.len());
-        assert_eq!(format!("{:?}", early.post.unwrap()), format!("{full:?}"));
+        assert_eq!(format!("{early_post:?}"), format!("{full:?}"));
     }
 }

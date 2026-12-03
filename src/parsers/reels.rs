@@ -1,5 +1,5 @@
 use crate::error::{FacebedError, FacebedResult};
-use crate::fetch::{get_json_blocks, FetchedPage};
+use crate::fetch::{get_json_blocks, EarlyFetch, FetchedPage};
 use crate::jq;
 use crate::parsers::util::{
     author_avatar_in_node, author_handle_in_node, author_id_in_node, contains_bytes, human_format,
@@ -20,13 +20,13 @@ struct SelectedContentNode {
 impl Parser for ReelsParser {
     async fn process(&self, ctx: &ParserCtx, post_path: &str) -> FacebedResult<ParsedPost> {
         let mut early = EarlyReel::new(post_path);
-        let page = ctx
+        match ctx
             .fetcher
-            .fetch_until(post_path, None, |bytes| early.try_complete(ctx, bytes))
-            .await?;
-        match early.post {
-            Some(post) => Ok(post),
-            None => parse_reel(ctx, post_path, &page),
+            .fetch_until_with(post_path, None, |bytes| early.try_complete(ctx, bytes))
+            .await?
+        {
+            EarlyFetch::Early(post) => Ok(post),
+            EarlyFetch::Full(page) => parse_reel(ctx, post_path, &page),
         }
     }
 }
@@ -48,7 +48,6 @@ struct EarlyReel<'a> {
     scanner: JsonBlockScanner,
     reactions_streamed: bool,
     tries_left: u8,
-    post: Option<ParsedPost>,
 }
 
 impl<'a> EarlyReel<'a> {
@@ -63,14 +62,11 @@ impl<'a> EarlyReel<'a> {
             scanner: JsonBlockScanner::default(),
             reactions_streamed: false,
             tries_left: Self::MAX_TRIES,
-            post: None,
         }
     }
 
-    fn try_complete(&mut self, ctx: &ParserCtx, prefix: &[u8]) -> bool {
-        let Some(video_id) = self.video_id else {
-            return false;
-        };
+    fn try_complete(&mut self, ctx: &ParserCtx, prefix: &[u8]) -> Option<ParsedPost> {
+        let video_id = self.video_id?;
         let mut new_block = false;
         let mut reactions = false;
         self.scanner.drain_completed_blocks(prefix, |block| {
@@ -93,7 +89,7 @@ impl<'a> EarlyReel<'a> {
         });
         self.reactions_streamed |= reactions;
         if !new_block || !self.reactions_streamed || self.tries_left == 0 {
-            return false;
+            return None;
         }
         self.tries_left -= 1;
         let html = String::from_utf8_lossy(prefix).into_owned();
@@ -101,11 +97,8 @@ impl<'a> EarlyReel<'a> {
         let parsed = FetchedPage::from_html(url, html, self.post_path, true, false)
             .and_then(|page| parse_reel(ctx, self.post_path, &page));
         match parsed {
-            Ok(post) if complete(&post) => {
-                self.post = Some(post);
-                true
-            }
-            _ => false,
+            Ok(post) if complete(&post) => Some(post),
+            _ => None,
         }
     }
 }
@@ -1951,12 +1944,16 @@ mod tests {
         let full = super::parse_reel(&ctx, path, &page(html.into(), path).unwrap()).unwrap();
 
         let mut early = super::EarlyReel::new(path);
-        let stopped_at = (1..=html.len())
-            .find(|&len| early.try_complete(&ctx, &html.as_bytes()[..len]))
+        let (stopped_at, early_post) = (1..=html.len())
+            .find_map(|len| {
+                early
+                    .try_complete(&ctx, &html.as_bytes()[..len])
+                    .map(|post| (len, post))
+            })
             .expect("a complete reel stops before the end of the page");
 
         assert!(stopped_at < html.len());
-        assert_eq!(format!("{:?}", early.post.unwrap()), format!("{full:?}"));
+        assert_eq!(format!("{early_post:?}"), format!("{full:?}"));
     }
 
     #[test]
@@ -1968,10 +1965,9 @@ mod tests {
         let full = super::parse_reel(&ctx, path, &page(html.into(), path).unwrap()).unwrap();
 
         let mut early = super::EarlyReel::new(path);
-        assert!(
-            early.try_complete(&ctx, html.as_bytes()),
-            "draining all blocks in a single chunk must complete immediately without waiting for another chunk"
-        );
-        assert_eq!(format!("{:?}", early.post.unwrap()), format!("{full:?}"));
+        let early_post = early
+            .try_complete(&ctx, html.as_bytes())
+            .expect("draining all blocks in a single chunk must complete immediately without waiting for another chunk");
+        assert_eq!(format!("{early_post:?}"), format!("{full:?}"));
     }
 }
