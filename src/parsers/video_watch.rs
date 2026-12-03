@@ -111,16 +111,19 @@ fn watch_complete(post: &ParsedPost) -> bool {
     post.date != 0 && post.thumbnail.is_some() && post.likes != "null"
 }
 
-/// Target-bound parse used by [`EarlyWatch`]: every field must come from
-/// `content_node` or a block mentioning `target_id` (no generic fallbacks), so
-/// a recommended feed video streaming earlier can never trigger early stop.
+/// Target-bound parse used by [`EarlyWatch`]: `content_node` must carry
+/// `target_id` as its own `id`, and every field pulled from other blocks must
+/// come from an object whose own `id` matches `target_id`, so a recommendation
+/// block that merely mentions `target_id` in a nested reference can never
+/// trigger an early stop.
 fn parse_page_strict(post_path: &str, page: &FetchedPage, target_id: &str) -> Option<ParsedPost> {
     let blocks = get_json_blocks(page.document(), true);
     let content_node = blocks
         .iter()
         .find_map(|bloc| {
             result_data(bloc).filter(|data| {
-                block_mentions_id(data, target_id)
+                data.get("id")
+                    .is_some_and(|id| crate::parsers::util::value_matches_id(id, target_id))
                     && jq::has(
                         data,
                         &["comment_rendering_instance", "video_view_count_renderer"],
@@ -128,23 +131,27 @@ fn parse_page_strict(post_path: &str, page: &FetchedPage, target_id: &str) -> Op
             })
         })?
         .clone();
-    let video_link = video_link_in_node(&content_node)
-        .or_else(|| video_link_in_target_blocks(&blocks, target_id))?;
+    let video_link = video_link_in_node(&content_node).or_else(|| {
+        blocks
+            .iter()
+            .find_map(|bloc| find_in_object_with_id(bloc, target_id, &direct_video_link))
+    })?;
     let owner = owner_in_node(&content_node).or_else(|| {
         blocks
             .iter()
-            .filter(|bloc| block_mentions_id(bloc, target_id))
-            .find_map(owner_in_node)
+            .find_map(|bloc| find_in_object_with_id(bloc, target_id, &direct_owner_in_object))
     })?;
     let op_name = owner_name_from_candidate(&owner)?;
     let date = creation_time_in_node(&content_node).or_else(|| {
         blocks
             .iter()
-            .filter(|bloc| block_mentions_id(bloc, target_id))
-            .find_map(creation_time_in_node)
+            .find_map(|bloc| find_in_object_with_id(bloc, target_id, &direct_creation_time))
     })?;
-    let thumbnail = thumbnail_in_node(&content_node)
-        .or_else(|| thumbnail_in_target_blocks(&blocks, target_id))?;
+    let thumbnail = thumbnail_in_node(&content_node).or_else(|| {
+        blocks
+            .iter()
+            .find_map(|bloc| find_in_object_with_id(bloc, target_id, &direct_thumbnail_in_object))
+    })?;
     let text = content_node
         .pointer("/title/text")
         .and_then(|v| v.as_str())
@@ -179,6 +186,115 @@ fn parse_page_strict(post_path: &str, page: &FetchedPage, target_id: &str) -> Op
         video_links: vec![video_link],
         thumbnail: Some(thumbnail),
     })
+}
+
+fn find_in_object_with_id<T>(
+    node: &Value,
+    target_id: &str,
+    extract: &impl Fn(&Value) -> Option<T>,
+) -> Option<T> {
+    match node {
+        Value::Object(map) => {
+            if node
+                .get("id")
+                .is_some_and(|id| crate::parsers::util::value_matches_id(id, target_id))
+            {
+                if let Some(found) = extract(node) {
+                    return Some(found);
+                }
+            }
+            map.values()
+                .find_map(|child| find_in_object_with_id(child, target_id, extract))
+        }
+        Value::Array(values) => values
+            .iter()
+            .find_map(|child| find_in_object_with_id(child, target_id, extract)),
+        _ => None,
+    }
+}
+
+fn direct_video_link(node: &Value) -> Option<String> {
+    if let Some(progressive_urls) = node
+        .get("videoDeliveryResponseFragment")
+        .and_then(|fragment| fragment.get("videoDeliveryResponseResult"))
+        .and_then(|result| result.get("progressive_urls"))
+        .and_then(Value::as_array)
+    {
+        for entry in progressive_urls {
+            if let Some(url) = entry
+                .get("progressive_url")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+            {
+                return Some(url.to_owned());
+            }
+        }
+    }
+    if let Some(legacy) = node.get("videoDeliveryLegacyFields") {
+        for key in ["browser_native_hd_url", "browser_native_sd_url"] {
+            if let Some(url) = legacy
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+            {
+                return Some(url.to_owned());
+            }
+        }
+    }
+    for key in ["playable_url_quality_hd", "playable_url"] {
+        if let Some(url) = node
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            return Some(url.to_owned());
+        }
+    }
+    None
+}
+
+fn direct_owner_in_object(node: &Value) -> Option<Value> {
+    for key in ["video_owner", "owner", "owning_profile", "owner_as_page"] {
+        if let Some(owner) = node.get(key) {
+            if owner_name_from_candidate(owner).is_some() {
+                return Some(owner.clone());
+            }
+        }
+    }
+    if let Some(arr) = node.get("actors").and_then(Value::as_array) {
+        for actor in arr {
+            if owner_name_from_candidate(actor).is_some() {
+                return Some(actor.clone());
+            }
+        }
+    }
+    None
+}
+
+fn direct_thumbnail_in_object(node: &Value) -> Option<String> {
+    for path in [
+        "/preferred_thumbnail/image/uri",
+        "/thumbnailImage/uri",
+        "/image/uri",
+    ] {
+        if let Some(uri) = node
+            .pointer(path)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(uri.to_owned());
+        }
+    }
+    None
+}
+
+fn direct_creation_time(node: &Value) -> Option<i64> {
+    node.get("creation_time")
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
+        .or_else(|| node.get("creation_story").and_then(creation_time_in_node))
 }
 
 pub(crate) fn parse_page(post_path: &str, page: &FetchedPage) -> FacebedResult<ParsedPost> {
@@ -288,8 +404,13 @@ fn get_video_link(
 fn video_link_in_target_blocks(blocks: &[Value], video_id: &str) -> Option<String> {
     blocks
         .iter()
-        .filter(|block| block_mentions_id(block, video_id))
-        .find_map(video_link_in_node)
+        .find_map(|block| find_in_object_with_id(block, video_id, &direct_video_link))
+        .or_else(|| {
+            blocks
+                .iter()
+                .filter(|block| block_mentions_id(block, video_id))
+                .find_map(video_link_in_node)
+        })
 }
 
 fn thumbnail_in_target_blocks(blocks: &[Value], video_id: &str) -> Option<String> {
@@ -394,6 +515,18 @@ fn get_content_node(
     target_video_id: Option<&str>,
 ) -> FacebedResult<Value> {
     if let Some(video_id) = target_video_id {
+        if let Some(data) = blocks.iter().find_map(|bloc| {
+            result_data(bloc).filter(|data| {
+                data.get("id")
+                    .is_some_and(|id| crate::parsers::util::value_matches_id(id, video_id))
+                    && jq::has(
+                        data,
+                        &["comment_rendering_instance", "video_view_count_renderer"],
+                    )
+            })
+        }) {
+            return Ok(data.clone());
+        }
         if let Some(data) = blocks.iter().find_map(|bloc| {
             result_data(bloc).filter(|data| {
                 block_mentions_id(data, video_id)
@@ -586,27 +719,26 @@ mod tests {
     #[test]
     fn early_watch_stops_before_trailing_comments_and_ignores_decoy_recommendations() {
         use crate::parsers::fixtures::page;
-        // Inject target id into the fixture blocks (the minimized fixture pruned
-        // redundant id fields), prepend a route seed + unrelated decoy video,
-        // and append trailing comments.
-        let seed = "<script type=\"application/json\" data-content-len=\"40\" data-sjs>{\"route\":{\"id\":\"1510336304185822\"}}</script>\n";
-        let decoy = "<script type=\"application/json\" data-content-len=\"99999\" data-sjs>{\"result\":{\"data\":{\"id\":\"999999\",\"owner\":{\"name\":\"Wrong Channel\"},\"creation_time\":1700000000,\"preferred_thumbnail\":{\"image\":{\"uri\":\"https://img.example/wrong.jpg\"}},\"videoDeliveryResponseFragment\":{\"videoDeliveryResponseResult\":{\"progressive_urls\":[{\"progressive_url\":\"https://video.example/wrong.mp4\"}]}},\"feedback\":{\"reaction_count\":{\"count\":5},\"total_comment_count\":1,\"comment_rendering_instance\":{},\"video_view_count_renderer\":{}}}}}</script>\n";
+        // Prepend a recommendation block whose OWN id is 999999 but that
+        // mentions the target id in a nested next-up reference; EarlyWatch must
+        // ignore it and wait for the real target objects.
+        let decoy = "<script type=\"application/json\" data-content-len=\"99999\" data-sjs>{\"result\":{\"data\":{\"id\":\"999999\",\"next_video\":{\"id\":\"1510336304185822\"},\"owner\":{\"name\":\"Wrong Channel\"},\"creation_time\":1700000000,\"preferred_thumbnail\":{\"image\":{\"uri\":\"https://img.example/wrong.jpg\"}},\"videoDeliveryResponseFragment\":{\"videoDeliveryResponseResult\":{\"progressive_urls\":[{\"progressive_url\":\"https://video.example/wrong.mp4\"}]}},\"feedback\":{\"reaction_count\":{\"count\":5},\"total_comment_count\":1,\"comment_rendering_instance\":{},\"video_view_count_renderer\":{}}}}}</script>\n";
         let target_blocks = include_str!("fixtures/page_video.html")
             .replace(
-                r#""video_view_count_renderer":{}"#,
-                r#""id":"1510336304185822","video_view_count_renderer":{}"#,
+                r#""data":{"feedback":{"#,
+                r#""data":{"id":"1510336304185822","feedback":{"#,
             )
             .replace(
                 r#""preferred_thumbnail""#,
                 r#""id":"1510336304185822","preferred_thumbnail""#,
             )
             .replace(
-                r#""creation_time":1790340004"#,
-                r#""id":"1510336304185822","creation_time":1790340004"#,
+                r#""media":{"creation_story""#,
+                r#""media":{"id":"1510336304185822","creation_story""#,
             );
         let trailing = "<script type=\"application/json\" data-content-len=\"99\" data-sjs>{\"comments\":[]}</script>\n";
         let html = target_blocks
-            .replace("<body>\n", &format!("<body>\n{seed}{decoy}"))
+            .replace("<body>\n", &format!("<body>\n{decoy}"))
             .replace("</body>", &format!("{trailing}</body>"));
         let path = "tintucvtv24/videos/1510336304185822/";
         let full = super::parse_page(path, &page(html.clone(), path).unwrap()).unwrap();
@@ -622,6 +754,7 @@ mod tests {
 
         assert!(stopped_at < html.len() - trailing.len());
         assert_eq!(early_post.author_name, "VTV24");
+        assert!(early_post.video_links[0].contains("fbcdn.net"));
         assert_eq!(early_post.video_links, full.video_links);
         assert_eq!(early_post.date, 1790340004);
     }

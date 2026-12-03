@@ -493,6 +493,10 @@ fn start_embed_scrape(state: &AppState, request: PostRequest<'_>) -> Result<Embe
     let path = request.path.to_owned();
     let kind = request.kind;
     let activity_origin = request.activity_origin.map(str::to_owned);
+    // Preserve the initiating caller's deadline so optional post-scrape lookups
+    // (video size probe, profile handle) stay capped by its remaining budget,
+    // while the shared scrape itself gets a fresh budget from admission.
+    let caller_deadline = crate::fetch::RESPONSE_DEADLINE.try_with(|d| *d).ok();
 
     tokio::spawn(async move {
         let _permit = permit;
@@ -528,7 +532,8 @@ fn start_embed_scrape(state: &AppState, request: PostRequest<'_>) -> Result<Embe
                     lookup_author_id.as_deref(),
                     winner,
                     req,
-                    started.elapsed(),
+                    started,
+                    caller_deadline,
                 )
                 .await;
                 if let Ok(mut cache) = state.embed_cache.lock() {
@@ -742,6 +747,30 @@ fn render(post: &ParsedPost, tz: i32, request: PostRequest<'_>) -> String {
     }
 }
 
+/// Decide whether the optional video Content-Length probe fits inside both the
+/// worker's and initiating caller's budgets, and return the tighter deadline
+/// for optional post-scrape lookups.
+fn optional_lookup_window(
+    worker_started: Instant,
+    worker_deadline: Option<Instant>,
+    caller_deadline: Option<Instant>,
+    now: Instant,
+) -> (bool, Option<Instant>) {
+    let effective_deadline = match (worker_deadline, caller_deadline) {
+        (Some(w), Some(c)) => Some(w.min(c)),
+        (Some(d), None) | (None, Some(d)) => Some(d),
+        (None, None) => None,
+    };
+    let caller_elapsed = caller_deadline.map_or(Duration::ZERO, |d| {
+        DISCORD_RESPONSE_BUDGET.saturating_sub(d.saturating_duration_since(now))
+    });
+    let elapsed = worker_started.elapsed().max(caller_elapsed);
+    let remaining = effective_deadline.map(|d| d.saturating_duration_since(now));
+    let allow_video_probe = elapsed < VIDEO_PROBE_SKIP_AFTER
+        && remaining.is_none_or(|time| time > Duration::from_millis(850));
+    (allow_video_probe, effective_deadline)
+}
+
 /// Resolve an optional author vanity handle and probe video Content-Length
 /// concurrently so the two independent HEAD requests never stack serially.
 async fn resolve_and_render(
@@ -750,34 +779,40 @@ async fn resolve_and_render(
     lookup_author_id: Option<&str>,
     winner: Option<usize>,
     request: PostRequest<'_>,
-    elapsed: Duration,
+    worker_started: Instant,
+    caller_deadline: Option<Instant>,
 ) -> String {
     let tz = state.config.load().timezone;
     let needs_video_probe = post.video_links.first().filter(|_| {
         matches!(request.kind, ParserKind::Reels | ParserKind::Watch) || post.image_links.is_empty()
     });
-    let remaining = crate::fetch::RESPONSE_DEADLINE
-        .try_with(|deadline| deadline.saturating_duration_since(Instant::now()))
-        .ok();
+    let worker_deadline = crate::fetch::RESPONSE_DEADLINE.try_with(|d| *d).ok();
+    let (allow_video_probe, lookup_deadline) = optional_lookup_window(
+        worker_started,
+        worker_deadline,
+        caller_deadline,
+        Instant::now(),
+    );
     let probe_url = needs_video_probe.filter(|_| {
-        let ok = elapsed < VIDEO_PROBE_SKIP_AFTER
-            && remaining.is_none_or(|time| time > Duration::from_millis(850));
-        if !ok {
+        if !allow_video_probe {
             debug!(
                 url = %post.url,
-                elapsed_ms = elapsed.as_millis(),
+                elapsed_ms = worker_started.elapsed().as_millis(),
                 "skipping video size probe; rendering inline video embed"
             );
         }
-        ok
+        allow_video_probe
     });
 
     let handle_fut = async {
         match lookup_author_id {
             Some(author_id) => {
-                crate::fetch::ACCOUNT_OVERRIDE
-                    .scope(winner, state.ctx.fetcher.resolve_profile_handle(author_id))
-                    .await
+                let fut = crate::fetch::ACCOUNT_OVERRIDE
+                    .scope(winner, state.ctx.fetcher.resolve_profile_handle(author_id));
+                match lookup_deadline {
+                    Some(deadline) => crate::fetch::RESPONSE_DEADLINE.scope(deadline, fut).await,
+                    None => fut.await,
+                }
             }
             None => None,
         }
@@ -1202,6 +1237,23 @@ mod tests {
         }));
         assert!(result.is_err());
         assert!(!map.lock().unwrap().contains_key("k"));
+    }
+
+    #[test]
+    fn optional_lookup_window_respects_initiating_caller_remaining_budget() {
+        let now = Instant::now();
+        let worker_deadline = Some(now + Duration::from_millis(5500));
+        // Caller spent 4.9s on share resolution + 3.0s scraping -> 600ms left.
+        let caller_deadline = Some(now + Duration::from_millis(600));
+        let (allow_probe, effective_deadline) =
+            optional_lookup_window(now, worker_deadline, caller_deadline, now);
+        assert!(!allow_probe);
+        assert_eq!(effective_deadline, caller_deadline);
+
+        // Fresh caller with plenty of time allows the probe.
+        let fresh_caller = Some(now + Duration::from_millis(5000));
+        let (allow_probe, _) = optional_lookup_window(now, worker_deadline, fresh_caller, now);
+        assert!(allow_probe);
     }
 
     #[test]

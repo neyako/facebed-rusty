@@ -39,8 +39,8 @@ impl Parser for StoriesParser {
     }
 }
 
-/// Extract `<author_id>` from `/stories/<author_id>/<media_id>`.
-fn story_author_id_from_path(post_path: &str) -> Option<&str> {
+/// Extract `(<author_id>, <media_id>)` from `/stories/<author_id>/<media_id>`.
+fn story_ids_from_path(post_path: &str) -> Option<(&str, &str)> {
     let path = post_path
         .split_once('?')
         .map_or(post_path, |(p, _)| p)
@@ -50,16 +50,22 @@ fn story_author_id_from_path(post_path: &str) -> Option<&str> {
         return None;
     }
     let author_id = segments.next()?;
-    (!author_id.is_empty() && author_id.chars().all(|c| c.is_ascii_digit())).then_some(author_id)
+    let media_id = segments.next()?;
+    if author_id.is_empty() || !author_id.chars().all(|c| c.is_ascii_digit()) || media_id.is_empty()
+    {
+        return None;
+    }
+    Some((author_id, media_id))
 }
 
 /// Zero-refetch early stop for `/stories/<author_id>/<media_id>` pages.
-/// Only stops early when the parsed bucket belongs to `<author_id>`, so a
-/// smaller story-tray bucket streaming earlier can never shadow the requested
-/// author's story (which otherwise relies on full-page largest-block order).
+/// Only stops early when the parsed bucket belongs to `<author_id>` AND the
+/// story node matches `<media_id>` (by node id or permalink), so a tray bucket
+/// — even another active story from the same author — can never shadow the
+/// requested story.
 struct EarlyStory<'a> {
     post_path: &'a str,
-    expected_author_id: Option<&'a str>,
+    expected_ids: Option<(&'a str, &'a str)>,
     scanner: JsonBlockScanner,
     tries_left: u8,
 }
@@ -70,18 +76,19 @@ impl<'a> EarlyStory<'a> {
     fn new(post_path: &'a str) -> Self {
         Self {
             post_path,
-            expected_author_id: story_author_id_from_path(post_path),
+            expected_ids: story_ids_from_path(post_path),
             scanner: JsonBlockScanner::default(),
             tries_left: Self::MAX_TRIES,
         }
     }
 
     fn try_complete(&mut self, ctx: &ParserCtx, prefix: &[u8]) -> Option<ParsedPost> {
-        let expected_author = self.expected_author_id?;
+        let (expected_author, expected_media) = self.expected_ids?;
         let mut saw_target_bucket = false;
         self.scanner.drain_completed_blocks(prefix, |block| {
             if contains_bytes(block, b"unified_stories_with_notes")
                 && contains_bytes(block, expected_author.as_bytes())
+                && contains_bytes(block, expected_media.as_bytes())
             {
                 saw_target_bucket = true;
             }
@@ -93,24 +100,30 @@ impl<'a> EarlyStory<'a> {
         let html = String::from_utf8_lossy(prefix).into_owned();
         let url = ensure_absolute(self.post_path);
         let page = FetchedPage::from_html(url, html, self.post_path, true, false).ok()?;
-        parse_page_for_author(ctx, self.post_path, &page, Some(expected_author)).ok()
+        parse_page_for_story(
+            ctx,
+            self.post_path,
+            &page,
+            Some((expected_author, expected_media)),
+        )
+        .ok()
     }
 }
 
 fn parse_page(ctx: &ParserCtx, post_path: &str, page: &FetchedPage) -> FacebedResult<ParsedPost> {
-    parse_page_for_author(ctx, post_path, page, None)
+    parse_page_for_story(ctx, post_path, page, None)
 }
 
-fn parse_page_for_author(
+fn parse_page_for_story(
     ctx: &ParserCtx,
     post_path: &str,
     page: &FetchedPage,
-    required_author_id: Option<&str>,
+    required_ids: Option<(&str, &str)>,
 ) -> FacebedResult<ParsedPost> {
     let html = page.document();
     let blocks = get_json_blocks(html, true);
-    let (bucket, node) = find_story_bucket_and_node_for_author(&blocks, required_author_id)
-        .ok_or_else(|| {
+    let (bucket, node) =
+        find_story_bucket_and_node_for_story(&blocks, required_ids).ok_or_else(|| {
             // No bucket = expired or login wall. Treat as NoData (24h-old stories vanish).
             FacebedError::no_data(format!(
                 "story unavailable for {} (expired or restricted)",
@@ -200,33 +213,48 @@ fn story_media(media: &Value) -> Option<(Vec<String>, Vec<String>, Option<String
 /// First match wins — FB usually puts the relevant bucket in the largest block.
 #[cfg(test)]
 fn find_story_bucket_and_node(blocks: &[Value]) -> Option<(Value, Value)> {
-    find_story_bucket_and_node_for_author(blocks, None)
+    find_story_bucket_and_node_for_story(blocks, None)
 }
 
-fn find_story_bucket_and_node_for_author(
+fn story_node_matches_media_id(node: &Value, media_id: &str) -> bool {
+    node.get("id")
+        .is_some_and(|id| crate::parsers::util::value_matches_id(id, media_id))
+        || node
+            .pointer("/story_card_info/permalink_info/uri")
+            .and_then(Value::as_str)
+            .is_some_and(|uri| uri.contains(media_id))
+}
+
+fn find_story_bucket_and_node_for_story(
     blocks: &[Value],
-    required_author_id: Option<&str>,
+    required_ids: Option<(&str, &str)>,
 ) -> Option<(Value, Value)> {
     for bloc in blocks {
         for usn in jq::all(bloc, "unified_stories_with_notes") {
             let Some(edges) = usn.get("edges").and_then(|e| e.as_array()) else {
                 continue;
             };
+            // walk up: the bucket is the parent containing usn + owner
+            let Some(bucket) = find_bucket_containing(bloc, usn) else {
+                continue;
+            };
+            if let Some((expected_author, expected_media)) = required_ids {
+                let owner_id = bucket.get("owner").and_then(author_id_in_node);
+                if owner_id.as_deref() != Some(expected_author) {
+                    continue;
+                }
+                let Some(node) = edges.iter().filter_map(|e| e.get("node")).find(|n| {
+                    n.get("attachments").is_some() && story_node_matches_media_id(n, expected_media)
+                }) else {
+                    continue;
+                };
+                return Some((bucket.clone(), node.clone()));
+            }
             let Some(node) = edges.first().and_then(|e| e.get("node")) else {
                 continue;
             };
             if node.get("attachments").is_none() {
                 continue;
-            }
-            // walk up: the bucket is the parent containing usn + owner
-            let Some(bucket) = find_bucket_containing(bloc, usn) else {
-                continue;
-            };
-            if let Some(expected) = required_author_id {
-                let owner_id = bucket.get("owner").and_then(author_id_in_node);
-                if owner_id.as_deref() != Some(expected) {
-                    continue;
-                }
             }
             return Some((bucket.clone(), node.clone()));
         }
@@ -325,14 +353,16 @@ mod tests {
     }
 
     #[test]
-    fn early_story_skips_tray_bucket_and_stops_on_requested_author() {
+    fn early_story_skips_other_and_same_author_wrong_media_before_target() {
         let path = "stories/999/abc123";
         let ctx = crate::parsers::fixtures::ctx();
-        let tray = r#"<script type="application/json" data-content-len="200" data-sjs>{"owner":{"id":"111","name":"Tray User"},"unified_stories_with_notes":{"edges":[{"node":{"creation_time":100,"attachments":[{"media":{"image":{"uri":"https://img.example/tray.jpg"}}}]}}]}}</script>"#;
-        let target = r#"<script type="application/json" data-content-len="500" data-sjs>{"owner":{"id":"999","name":"Target User"},"unified_stories_with_notes":{"edges":[{"node":{"creation_time":200,"attachments":[{"media":{"image":{"uri":"https://img.example/target.jpg"}}}]}}]}}</script>"#;
+        let other_author = r#"<script type="application/json" data-content-len="200" data-sjs>{"owner":{"id":"111","name":"Tray User"},"unified_stories_with_notes":{"edges":[{"node":{"id":"abc123","creation_time":100,"attachments":[{"media":{"image":{"uri":"https://img.example/tray.jpg"}}}]}}]}}</script>"#;
+        let same_author_wrong_story = r#"<script type="application/json" data-content-len="250" data-sjs>{"owner":{"id":"999","name":"Target User"},"unified_stories_with_notes":{"edges":[{"node":{"id":"other999","creation_time":150,"attachments":[{"media":{"image":{"uri":"https://img.example/wrong-story.jpg"}}}]}}]}}</script>"#;
+        let target = r#"<script type="application/json" data-content-len="500" data-sjs>{"owner":{"id":"999","name":"Target User"},"unified_stories_with_notes":{"edges":[{"node":{"id":"abc123","creation_time":200,"attachments":[{"media":{"image":{"uri":"https://img.example/target.jpg"}}}]}}]}}</script>"#;
         let trailing = r#"<script type="application/json" data-content-len="50" data-sjs>{"extra":true}</script>"#;
-        let html =
-            format!("<html><head></head><body>\n{tray}\n{target}\n{trailing}\n</body></html>");
+        let html = format!(
+            "<html><head></head><body>\n{other_author}\n{same_author_wrong_story}\n{target}\n{trailing}\n</body></html>"
+        );
 
         let mut early = super::EarlyStory::new(path);
         let (stopped_at, post) = (1..=html.len())
@@ -341,7 +371,7 @@ mod tests {
                     .try_complete(&ctx, &html.as_bytes()[..len])
                     .map(|post| (len, post))
             })
-            .expect("story for requested author must stop before trailing blocks");
+            .expect("story for requested author and media id must stop before trailing blocks");
         assert!(stopped_at < html.len() - trailing.len());
         assert_eq!(post.author_name, "Target User");
         assert_eq!(post.image_links, vec!["https://img.example/target.jpg"]);
