@@ -300,46 +300,30 @@ fn media_image_uri(media: &Value) -> Option<String> {
     None
 }
 
-fn get_curr_media_image(
-    blocks: &[Value],
-    target_id: Option<&str>,
-    allow_fallbacks: bool,
-) -> Option<String> {
-    if let Some(target_id) = target_id {
-        for bloc in blocks {
-            for media in jq::all(bloc, "currMedia") {
-                if media
-                    .get("id")
-                    .is_some_and(|id| value_matches_id(id, target_id))
-                {
-                    if let Some(uri) = media_image_uri(media) {
-                        return Some(uri);
-                    }
-                }
-            }
-        }
-        if !allow_fallbacks {
-            return None;
-        }
-        for bloc in blocks {
-            for media in jq::all(bloc, "currMedia") {
-                if media.get("id").is_none_or(Value::is_null) {
-                    if let Some(uri) = media_image_uri(media) {
-                        return Some(uri);
-                    }
-                }
-            }
-        }
-        return None;
-    }
-
-    if !allow_fallbacks {
-        return None;
-    }
+fn get_target_curr_media_image(blocks: &[Value], target_id: &str) -> Option<String> {
     for bloc in blocks {
         for media in jq::all(bloc, "currMedia") {
-            if let Some(uri) = media_image_uri(media) {
-                return Some(uri);
+            if media
+                .get("id")
+                .is_some_and(|id| value_matches_id(id, target_id))
+            {
+                if let Some(uri) = media_image_uri(media) {
+                    return Some(uri);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn get_fallback_curr_media_image(blocks: &[Value], target_id: Option<&str>) -> Option<String> {
+    for bloc in blocks {
+        for media in jq::all(bloc, "currMedia") {
+            let id_allowed = target_id.is_none() || media.get("id").is_none_or(Value::is_null);
+            if id_allowed {
+                if let Some(uri) = media_image_uri(media) {
+                    return Some(uri);
+                }
             }
         }
     }
@@ -378,21 +362,26 @@ fn get_single_image(
     target_id: Option<&str>,
     allow_fallbacks: bool,
 ) -> Option<String> {
-    if let Some(uri) = get_curr_media_image(blocks, target_id, allow_fallbacks) {
-        return Some(uri);
+    if let Some(id) = target_id {
+        if let Some(uri) = get_target_curr_media_image(blocks, id) {
+            return Some(uri);
+        }
     }
     if !allow_fallbacks {
         return None;
     }
-    // Prefer a prefetch entry from the target `currMedia` block itself (which
-    // also preserves profile photos under `-1` buckets without pulling author
-    // avatars from the content sidebar or stickers/photos from UFI comments).
+    // Prefer a prefetch entry from the target `currMedia` block itself before
+    // untargeted fallbacks (also preserving profile photos under `-1` buckets
+    // without pulling author avatars from the sidebar or UFI comment media).
     for bloc in blocks {
         if jq::has(bloc, &["prefetch_uris_v2"]) && block_has_target_curr_media(bloc, target_id) {
             if let Some(uri) = prefetch_photo_in_block(bloc, |uri| !is_static_ui_asset(uri)) {
                 return Some(uri);
             }
         }
+    }
+    if let Some(uri) = get_fallback_curr_media_image(blocks, target_id) {
+        return Some(uri);
     }
     for bloc in blocks {
         if jq::has(bloc, &["prefetch_uris_v2"]) {
@@ -522,9 +511,20 @@ mod tests {
         );
 
         // Even if currMedia lacks an inline image, its target-bound prefetch_uris_v2
-        // beats a larger UFI block's comment photo and preserves `-1` profile photos.
+        // beats a larger UFI block's comment photo and an ID-less currMedia decoy,
+        // while preserving `-1` profile photos.
         let prefetch_only = vec![
             blocks[0].clone(),
+            json!({
+                "result": {
+                    "data": {
+                        "currMedia": {
+                            "__typename": "Photo",
+                            "image": {"uri": "https://scontent-sea5-1.xx.fbcdn.net/v/t39.30808-6/idless-decoy.jpg"}
+                        }
+                    }
+                }
+            }),
             json!({
                 "result": {
                     "data": {"currMedia": {"id": "555", "__typename": "Photo"}},
