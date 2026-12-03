@@ -13,8 +13,8 @@ use crate::fetch::{resolve_share_link, Fetcher};
 use crate::notifier::Notifier;
 use crate::parsers::{
     comment::CommentParser, json_post::JsonPostParser, photocom::PhotocomParser,
-    reels::ReelsParser, resolve_facebook_author_handle, single_photo::SinglePhotoParser,
-    stories::StoriesParser, video_watch::VideoWatchParser, ParsedPost, Parser, ParserCtx,
+    reels::ReelsParser, single_photo::SinglePhotoParser, stories::StoriesParser,
+    video_watch::VideoWatchParser, ParsedPost, Parser, ParserCtx,
 };
 use crate::url_clean;
 use activity::{activity_status, share_activity_response, user_activity_status};
@@ -24,7 +24,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use dispatch::{is_share_path, select_kind, strip_comment_id, ParserKind};
-use race::scrape_with_accounts;
+use race::scrape_with_accounts_raw;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -43,6 +43,12 @@ pub struct Metrics {
 }
 
 #[derive(Clone)]
+pub struct PendingEmbed {
+    pub body: String,
+    pub no_store: bool,
+}
+
+#[derive(Clone)]
 pub struct AppState {
     pub config: Arc<arc_swap::ArcSwap<Config>>,
     pub ctx: Arc<ParserCtx>,
@@ -52,6 +58,8 @@ pub struct AppState {
     pub fetch_limit: Arc<tokio::sync::Semaphore>,
     pub pending_activity:
         Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Receiver<StatusCode>>>>,
+    pub pending_embeds:
+        Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<PendingEmbed>>>>>,
     pub metrics: Arc<Metrics>,
     pub started_at: Instant,
 }
@@ -433,9 +441,148 @@ impl PostRequest<'_> {
     }
 }
 
+/// Removes a singleflight entry when its worker exits (normally or via panic),
+/// so a failed task can never leave a dead receiver wedged in the map.
+pub(super) struct PendingGuard<V> {
+    map: Arc<std::sync::Mutex<HashMap<String, V>>>,
+    key: String,
+}
+
+impl<V> PendingGuard<V> {
+    pub(super) fn new(map: Arc<std::sync::Mutex<HashMap<String, V>>>, key: String) -> Self {
+        Self { map, key }
+    }
+}
+
+impl<V> Drop for PendingGuard<V> {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.map.lock() {
+            pending.remove(&self.key);
+        }
+    }
+}
+
+enum EmbedJoin {
+    Cached(String),
+    Inflight(tokio::sync::watch::Receiver<Option<PendingEmbed>>),
+}
+
+fn start_embed_scrape(state: &AppState, request: PostRequest<'_>) -> Result<EmbedJoin, ()> {
+    let cache_key = request.cache_key();
+    let mut pending = state.pending_embeds.lock().map_err(|_| ())?;
+    // Check under the pending lock so a completing scrape cannot slip between
+    // the cache lookup and registering its replacement.
+    if let Ok(mut cache) = state.embed_cache.lock() {
+        if let Some(body) = cache.get(&cache_key, Instant::now()) {
+            return Ok(EmbedJoin::Cached(body));
+        }
+    }
+    if let Some(rx) = pending.get(&cache_key) {
+        return Ok(EmbedJoin::Inflight(rx.clone()));
+    }
+    let permit = state
+        .fetch_limit
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ())?;
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    pending.insert(cache_key.clone(), rx.clone());
+    drop(pending);
+
+    let state = state.clone();
+    let path = request.path.to_owned();
+    let kind = request.kind;
+    let activity_origin = request.activity_origin.map(str::to_owned);
+    // Preserve the initiating caller's deadline so optional post-scrape lookups
+    // (video size probe, profile handle) stay capped by its remaining budget,
+    // while the shared scrape itself gets a fresh budget from admission.
+    let caller_deadline = crate::fetch::RESPONSE_DEADLINE.try_with(|d| *d).ok();
+
+    tokio::spawn(async move {
+        let _permit = permit;
+        let _guard = PendingGuard::new(state.pending_embeds.clone(), cache_key.clone());
+        // Give the shared worker a full budget from admission so a caller that
+        // already spent seconds on share resolution cannot starve a fresh
+        // direct request coalesced onto the same scrape. Each caller still
+        // enforces its own remaining budget via `process_with_deadline`.
+        let started = Instant::now();
+        let deadline = started + DISCORD_RESPONSE_BUDGET;
+        let outcome = tokio::time::timeout(
+            DISCORD_RESPONSE_BUDGET,
+            crate::fetch::RESPONSE_DEADLINE.scope(deadline, async {
+                let (mut post, lookup_author_id, winner) =
+                    match scrape_with_accounts_raw(&state, &path, kind).await {
+                        Ok(scraped) => scraped,
+                        Err(e) => {
+                            return PendingEmbed {
+                                body: error_embed_body(&state, &path, e),
+                                no_store: false,
+                            };
+                        }
+                    };
+                let render_started = Instant::now();
+                let req = PostRequest {
+                    path: &path,
+                    kind,
+                    activity_origin: activity_origin.as_deref(),
+                };
+                let body = resolve_and_render(
+                    &state,
+                    &mut post,
+                    lookup_author_id.as_deref(),
+                    winner,
+                    req,
+                    started,
+                    caller_deadline,
+                )
+                .await;
+                if let Ok(mut cache) = state.embed_cache.lock() {
+                    let now = Instant::now();
+                    if activity_eligible(&post) {
+                        if let Some(id) = crate::activity::status_id(&post.url) {
+                            cache.insert_activity(&id, post.clone(), now);
+                        }
+                        if let Some(routed_id) =
+                            crate::activity::status_id(&url_clean::ensure_absolute(&path))
+                        {
+                            cache.insert_activity(&routed_id, post, now);
+                        }
+                    }
+                    cache.insert(&cache_key, body.clone(), now);
+                }
+                debug!(
+                    path = %path,
+                    kind = ?kind,
+                    render_ms = render_started.elapsed().as_millis(),
+                    total_ms = started.elapsed().as_millis(),
+                    "embed rendered"
+                );
+                PendingEmbed {
+                    body,
+                    no_store: false,
+                }
+            }),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            warn!(
+                path = %path,
+                budget_ms = DISCORD_RESPONSE_BUDGET.as_millis(),
+                "full scrape exceeded Discord response budget"
+            );
+            PendingEmbed {
+                body: format_timeout_embed(&url_clean::ensure_absolute(&path)),
+                no_store: true,
+            }
+        });
+        let _ = tx.send(Some(outcome));
+    });
+
+    Ok(EmbedJoin::Inflight(rx))
+}
+
 async fn process(state: &AppState, request: PostRequest<'_>) -> Response {
     let path = request.path;
-    let kind = request.kind;
     let cache_key = request.cache_key();
     state
         .metrics
@@ -452,36 +599,26 @@ async fn process(state: &AppState, request: PostRequest<'_>) -> Response {
         }
     }
 
-    let _permit = match state.fetch_limit.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => return busy_response(),
+    let mut rx = match start_embed_scrape(state, request) {
+        Ok(EmbedJoin::Cached(body)) => {
+            debug!(path = %path, cached = true, "embed cache hit");
+            return html_response(body);
+        }
+        Ok(EmbedJoin::Inflight(rx)) => rx,
+        Err(()) => return busy_response(),
     };
 
-    let process_started = crate::fetch::RESPONSE_DEADLINE
-        .try_with(|deadline| *deadline - DISCORD_RESPONSE_BUDGET)
-        .unwrap_or_else(|_| Instant::now());
-    let post = match scrape_with_accounts(state, path, kind).await {
-        Ok(post) => post,
-        Err(e) => return error_response(state, path, e),
-    };
-    let render_started = Instant::now();
-    let body = render_with_size_check(state, &post, request, process_started.elapsed()).await;
-    if let Ok(mut cache) = state.embed_cache.lock() {
-        if activity_eligible(&post) {
-            if let Some(id) = crate::activity::status_id(&post.url) {
-                cache.insert_activity(&id, post, Instant::now());
-            }
-        }
-        cache.insert(&cache_key, body.clone(), Instant::now());
+    if rx.borrow().is_none() && rx.changed().await.is_err() {
+        return no_store_html_response(format_timeout_embed(&url_clean::ensure_absolute(path)));
     }
-    debug!(
-        path = %path,
-        kind = ?kind,
-        render_ms = render_started.elapsed().as_millis(),
-        total_ms = process_started.elapsed().as_millis(),
-        "embed rendered"
-    );
-    html_response(body)
+    let Some(done) = rx.borrow().clone() else {
+        return no_store_html_response(format_timeout_embed(&url_clean::ensure_absolute(path)));
+    };
+    if done.no_store {
+        no_store_html_response(done.body)
+    } else {
+        html_response(done.body)
+    }
 }
 
 // Discord's embed crawler aborts ~10.0s after fetch start (measured 2026-07-16
@@ -534,36 +671,54 @@ async fn run_parser(
     state: &AppState,
     path: &str,
     kind: ParserKind,
-) -> Result<ParsedPost, FacebedError> {
-    let post = match kind {
-        ParserKind::JsonPost => JsonPostParser.process(&state.ctx, path).await,
-        ParserKind::SinglePhoto => SinglePhotoParser.process(&state.ctx, path).await,
-        ParserKind::Photocom => PhotocomParser.process(&state.ctx, path).await,
-        ParserKind::Reels => ReelsParser.process(&state.ctx, path).await,
-        ParserKind::Watch => VideoWatchParser.process(&state.ctx, path).await,
-        ParserKind::Stories => StoriesParser.process(&state.ctx, path).await,
-        ParserKind::Comment => {
-            match CommentParser.process(&state.ctx, path).await {
-                Err(FacebedError::NoData(reason)) => {
-                    // Comment absent from SSR HTML — embed the underlying post
-                    // instead of erroring with C.
-                    let stripped = strip_comment_id(path);
-                    let Some(fallback) = select_kind(&stripped) else {
-                        return Err(FacebedError::no_data(reason));
-                    };
-                    debug!(
-                        path = %stripped,
-                        kind = ?fallback,
-                        %reason,
-                        "comment not found; falling back to post embed"
-                    );
-                    Box::pin(run_parser(state, &stripped, fallback)).await
-                }
-                other => other,
+) -> Result<(ParsedPost, Option<String>), FacebedError> {
+    let with_lookup = |post: ParsedPost| {
+        let lookup_id = post
+            .author_handle
+            .is_none()
+            .then(|| post.author_id.clone())
+            .flatten();
+        (post, lookup_id)
+    };
+    match kind {
+        ParserKind::JsonPost => JsonPostParser.process_draft(&state.ctx, path).await,
+        ParserKind::SinglePhoto => SinglePhotoParser
+            .process(&state.ctx, path)
+            .await
+            .map(with_lookup),
+        ParserKind::Photocom => PhotocomParser
+            .process(&state.ctx, path)
+            .await
+            .map(with_lookup),
+        ParserKind::Reels => ReelsParser.process(&state.ctx, path).await.map(with_lookup),
+        ParserKind::Watch => VideoWatchParser
+            .process(&state.ctx, path)
+            .await
+            .map(with_lookup),
+        ParserKind::Stories => StoriesParser
+            .process(&state.ctx, path)
+            .await
+            .map(with_lookup),
+        ParserKind::Comment => match CommentParser.process(&state.ctx, path).await {
+            Ok(post) => Ok(with_lookup(post)),
+            Err(FacebedError::NoData(reason)) => {
+                // Comment absent from SSR HTML — embed the underlying post
+                // instead of erroring with C.
+                let stripped = strip_comment_id(path);
+                let Some(fallback) = select_kind(&stripped) else {
+                    return Err(FacebedError::no_data(reason));
+                };
+                debug!(
+                    path = %stripped,
+                    kind = ?fallback,
+                    %reason,
+                    "comment not found; falling back to post embed"
+                );
+                Box::pin(run_parser(state, &stripped, fallback)).await
             }
-        }
-    }?;
-    Ok(resolve_facebook_author_handle(&state.ctx, post).await)
+            Err(e) => Err(e),
+        },
+    }
 }
 
 /// Discord's media proxy refuses to inline videos larger than ~25 MB, leaving
@@ -592,37 +747,93 @@ fn render(post: &ParsedPost, tz: i32, request: PostRequest<'_>) -> String {
     }
 }
 
-async fn render_with_size_check(
+/// Decide whether the optional video Content-Length probe fits inside both the
+/// worker's and initiating caller's budgets, and return the tighter deadline
+/// for optional post-scrape lookups.
+fn optional_lookup_window(
+    worker_started: Instant,
+    worker_deadline: Option<Instant>,
+    caller_deadline: Option<Instant>,
+    now: Instant,
+) -> (bool, Option<Instant>) {
+    let effective_deadline = match (worker_deadline, caller_deadline) {
+        (Some(w), Some(c)) => Some(w.min(c)),
+        (Some(d), None) | (None, Some(d)) => Some(d),
+        (None, None) => None,
+    };
+    let caller_elapsed = caller_deadline.map_or(Duration::ZERO, |d| {
+        DISCORD_RESPONSE_BUDGET.saturating_sub(d.saturating_duration_since(now))
+    });
+    let elapsed = now
+        .saturating_duration_since(worker_started)
+        .max(caller_elapsed);
+    let remaining = effective_deadline.map(|d| d.saturating_duration_since(now));
+    let allow_video_probe = elapsed < VIDEO_PROBE_SKIP_AFTER
+        && remaining.is_none_or(|time| time > Duration::from_millis(850));
+    (allow_video_probe, effective_deadline)
+}
+
+/// Resolve an optional author vanity handle and probe video Content-Length
+/// concurrently so the two independent HEAD requests never stack serially.
+async fn resolve_and_render(
     state: &AppState,
-    post: &ParsedPost,
+    post: &mut ParsedPost,
+    lookup_author_id: Option<&str>,
+    winner: Option<usize>,
     request: PostRequest<'_>,
-    elapsed: Duration,
+    worker_started: Instant,
+    caller_deadline: Option<Instant>,
 ) -> String {
     let tz = state.config.load().timezone;
-    let Some(video_url) = post.video_links.first() else {
-        return render(post, tz, request);
+    let needs_video_probe = post.video_links.first().filter(|_| {
+        matches!(request.kind, ParserKind::Reels | ParserKind::Watch) || post.image_links.is_empty()
+    });
+    let worker_deadline = crate::fetch::RESPONSE_DEADLINE.try_with(|d| *d).ok();
+    let (allow_video_probe, lookup_deadline) = optional_lookup_window(
+        worker_started,
+        worker_deadline,
+        caller_deadline,
+        Instant::now(),
+    );
+    let probe_url = needs_video_probe.filter(|_| {
+        if !allow_video_probe {
+            debug!(
+                url = %post.url,
+                elapsed_ms = worker_started.elapsed().as_millis(),
+                "skipping video size probe; rendering inline video embed"
+            );
+        }
+        allow_video_probe
+    });
+
+    let handle_fut = async {
+        match lookup_author_id {
+            Some(author_id) => {
+                let fut = crate::fetch::ACCOUNT_OVERRIDE
+                    .scope(winner, state.ctx.fetcher.resolve_profile_handle(author_id));
+                match lookup_deadline {
+                    Some(deadline) => crate::fetch::RESPONSE_DEADLINE.scope(deadline, fut).await,
+                    None => fut.await,
+                }
+            }
+            None => None,
+        }
     };
-    // Mixed image/video posts render an image grid and need no video probe.
-    if !matches!(request.kind, ParserKind::Reels | ParserKind::Watch)
-        && !post.image_links.is_empty()
-    {
+    let size_fut = async {
+        match probe_url {
+            Some(video_url) => state.fetcher.head_content_length(video_url).await,
+            None => None,
+        }
+    };
+
+    let (resolved_handle, size) = tokio::join!(handle_fut, size_fut);
+    if let Some(handle) = resolved_handle {
+        post.author_handle = Some(handle);
+    }
+
+    if needs_video_probe.is_none() {
         return render(post, tz, request);
     }
-    let remaining = crate::fetch::RESPONSE_DEADLINE
-        .try_with(|deadline| deadline.saturating_duration_since(Instant::now()))
-        .ok();
-    let size = if elapsed < VIDEO_PROBE_SKIP_AFTER
-        && remaining.is_none_or(|time| time > Duration::from_millis(850))
-    {
-        state.fetcher.head_content_length(video_url).await
-    } else {
-        debug!(
-            url = %post.url,
-            elapsed_ms = elapsed.as_millis(),
-            "skipping video size probe; rendering inline video embed"
-        );
-        None
-    };
     let Some(size) = size else {
         // Server didn't advertise Content-Length — assume it's fine and let
         // Discord try. Better to attempt the inline than silently downgrade
@@ -646,7 +857,7 @@ async fn render_with_size_check(
     format_oversized_video_embed(post, tz, activity_origin)
 }
 
-fn error_response(state: &AppState, path: &str, e: FacebedError) -> Response {
+fn error_embed_body(state: &AppState, path: &str, e: FacebedError) -> String {
     state
         .metrics
         .errors
@@ -684,7 +895,11 @@ fn error_response(state: &AppState, path: &str, e: FacebedError) -> Response {
             warn!(path = %path, error = %e, "unclassified error");
         }
     }
-    html_response(format_error_embed(&url, code))
+    format_error_embed(&url, code)
+}
+
+fn error_response(state: &AppState, path: &str, e: FacebedError) -> Response {
+    html_response(error_embed_body(state, path, e))
 }
 
 #[cfg(test)]
@@ -717,6 +932,7 @@ pub(crate) mod test_support {
             )),
             fetch_limit: Arc::new(tokio::sync::Semaphore::new(0)),
             pending_activity: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            pending_embeds: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             metrics: Arc::new(Metrics::default()),
             started_at: Instant::now(),
         }
@@ -983,6 +1199,63 @@ mod tests {
     fn oembed_json_defaults_unknown_type_to_link() {
         let json = build_oembed_json("❤️ 1", "A", "https://www.facebook.com/x", "garbage").unwrap();
         assert!(json.contains(r#""type":"link""#));
+    }
+
+    #[tokio::test]
+    async fn concurrent_direct_embed_requests_coalesce_to_one_scrape() {
+        let state = test_state();
+        state.fetch_limit.add_permits(1);
+        let req = PostRequest {
+            path: "groups/example/posts/123",
+            kind: ParserKind::JsonPost,
+            activity_origin: Some("https://facebed.example"),
+        };
+        let first = match start_embed_scrape(&state, req) {
+            Ok(EmbedJoin::Inflight(rx)) => rx,
+            _ => panic!("first cold request must start an in-flight scrape"),
+        };
+        assert_eq!(state.fetch_limit.available_permits(), 0);
+        let second = match start_embed_scrape(&state, req) {
+            Ok(EmbedJoin::Inflight(rx)) => rx,
+            _ => panic!("concurrent request for same key must join in-flight scrape"),
+        };
+        assert!(first.same_channel(&second));
+        assert_eq!(state.pending_embeds.lock().unwrap().len(), 1);
+        let other = PostRequest {
+            path: "groups/example/posts/999",
+            kind: ParserKind::JsonPost,
+            activity_origin: Some("https://facebed.example"),
+        };
+        assert!(start_embed_scrape(&state, other).is_err());
+    }
+
+    #[test]
+    fn pending_guard_cleans_up_on_unwind() {
+        let map = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        map.lock().unwrap().insert("k".to_owned(), 1u8);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = PendingGuard::new(map.clone(), "k".to_owned());
+            panic!("simulated worker panic");
+        }));
+        assert!(result.is_err());
+        assert!(!map.lock().unwrap().contains_key("k"));
+    }
+
+    #[test]
+    fn optional_lookup_window_respects_initiating_caller_remaining_budget() {
+        let now = Instant::now();
+        let worker_deadline = Some(now + Duration::from_millis(5500));
+        // Caller spent 4.9s on share resolution + 3.0s scraping -> 600ms left.
+        let caller_deadline = Some(now + Duration::from_millis(600));
+        let (allow_probe, effective_deadline) =
+            optional_lookup_window(now, worker_deadline, caller_deadline, now);
+        assert!(!allow_probe);
+        assert_eq!(effective_deadline, caller_deadline);
+
+        // Fresh caller with plenty of time allows the probe.
+        let fresh_caller = Some(now + Duration::from_millis(5000));
+        let (allow_probe, _) = optional_lookup_window(now, worker_deadline, fresh_caller, now);
+        assert!(allow_probe);
     }
 
     #[test]

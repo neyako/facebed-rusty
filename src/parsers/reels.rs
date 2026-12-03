@@ -1,9 +1,9 @@
 use crate::error::{FacebedError, FacebedResult};
-use crate::fetch::{get_json_blocks, FetchedPage};
+use crate::fetch::{get_json_blocks, EarlyFetch, FetchedPage};
 use crate::jq;
 use crate::parsers::util::{
-    author_avatar_in_node, author_handle_in_node, author_id_in_node, human_format,
-    thumbnail_in_node, val_str_at,
+    author_avatar_in_node, author_handle_in_node, author_id_in_node, contains_bytes, human_format,
+    thumbnail_in_node, val_str_at, JsonBlockScanner,
 };
 use crate::parsers::{banned_post, ParsedPost, Parser, ParserCtx};
 use serde_json::Value;
@@ -19,15 +19,99 @@ struct SelectedContentNode {
 
 impl Parser for ReelsParser {
     async fn process(&self, ctx: &ParserCtx, post_path: &str) -> FacebedResult<ParsedPost> {
-        // Full read, always. The old early-stop scanner (stop once delivery +
-        // owner + engagement + strict creation_story blocks had streamed)
-        // mispredicted too often after FB moved content late in the body
-        // (79-92%): a stopped prefix that failed to parse forced a second
-        // full fetch, ~1.8s of the Discord budget — more than the early stop
-        // ever saved. A single full read is ~1.3-2.3s for a ~2.9 MB page.
-        let page = ctx.fetcher.fetch(post_path).await?;
-        parse_reel(ctx, post_path, &page)
+        let mut early = EarlyReel::new(post_path);
+        match ctx
+            .fetcher
+            .fetch_until_with(post_path, None, |bytes| early.try_complete(ctx, bytes))
+            .await?
+        {
+            EarlyFetch::Early(post) => Ok(post),
+            EarlyFetch::Full(page) => parse_reel(ctx, post_path, &page),
+        }
     }
+}
+
+/// Early stop for a streaming reel page.
+///
+/// Facebook generates a ~3.2 MB reel page while streaming it, in bursts.
+/// Everything the embed reads lands in the first ~40% (~1.3s in); the rest is
+/// comments and recommendations, ~0.5s more (18 prod reels, 2026-12-03). Once
+/// the target's reaction block has streamed, the prefix is parsed again each
+/// time another block about the reel completes, and the read stops only when
+/// that parse is [`complete`]. Otherwise it reads to the end like a plain
+/// fetch, so the result matches a full read. (The early-stop scanner removed
+/// 2026-08-29 stopped on byte markers alone; a stopped prefix that then failed
+/// to parse cost a second full fetch.)
+struct EarlyReel<'a> {
+    post_path: &'a str,
+    video_id: Option<&'a str>,
+    scanner: JsonBlockScanner,
+    reactions_streamed: bool,
+    tries_left: u8,
+}
+
+impl<'a> EarlyReel<'a> {
+    /// A prefix parse costs ~10ms; a reel that never completes gets at most
+    /// this many before the read just runs to the end.
+    const MAX_TRIES: u8 = 6;
+
+    fn new(post_path: &'a str) -> Self {
+        Self {
+            post_path,
+            video_id: reel_id_from_path(post_path),
+            scanner: JsonBlockScanner::default(),
+            reactions_streamed: false,
+            tries_left: Self::MAX_TRIES,
+        }
+    }
+
+    fn try_complete(&mut self, ctx: &ParserCtx, prefix: &[u8]) -> Option<ParsedPost> {
+        let video_id = self.video_id?;
+        let mut new_block = false;
+        let mut reactions = false;
+        self.scanner.drain_completed_blocks(prefix, |block| {
+            if !contains_bytes(block, video_id.as_bytes()) {
+                return;
+            }
+            let has_reactions = contains_bytes(block, b"unified_reactors");
+            reactions |= has_reactions;
+            if has_reactions
+                || [
+                    &b"creation_story"[..],
+                    b"videoDeliveryResponseFragment",
+                    b"\"owner\"",
+                ]
+                .iter()
+                .any(|marker| contains_bytes(block, marker))
+            {
+                new_block = true;
+            }
+        });
+        self.reactions_streamed |= reactions;
+        if !new_block || !self.reactions_streamed || self.tries_left == 0 {
+            return None;
+        }
+        self.tries_left -= 1;
+        let html = String::from_utf8_lossy(prefix).into_owned();
+        let url = crate::url_clean::ensure_absolute(self.post_path);
+        let parsed = FetchedPage::from_html(url, html, self.post_path, true, false)
+            .and_then(|page| parse_reel(ctx, self.post_path, &page));
+        match parsed {
+            Ok(post) if complete(&post) => Some(post),
+            _ => None,
+        }
+    }
+}
+
+/// Every optional field [`parse_reel`] can fill from a later block has been
+/// filled: reaction counts, date, thumbnail and avatar. (The share URL is not
+/// checked: for a reel it equals the fallback.) A banned author's placeholder
+/// never qualifies, so it is decided on the full page.
+fn complete(post: &ParsedPost) -> bool {
+    post.likes != "null"
+        && post.date != 0
+        && post.thumbnail.is_some()
+        && post.author_avatar_url.is_some()
 }
 
 pub(crate) fn parse_reel(
@@ -1849,5 +1933,41 @@ mod tests {
             find_avatar_for_author_id(&blocks, "42").as_deref(),
             Some("https://img.example/uploader.jpg")
         );
+    }
+
+    #[test]
+    fn early_stop_on_streamed_fixture_matches_full_read() {
+        use crate::parsers::fixtures::{ctx, page};
+        let html = include_str!("fixtures/reel.html");
+        let path = "reel/1052271451146452";
+        let ctx = ctx();
+        let full = super::parse_reel(&ctx, path, &page(html.into(), path).unwrap()).unwrap();
+
+        let mut early = super::EarlyReel::new(path);
+        let (stopped_at, early_post) = (1..=html.len())
+            .find_map(|len| {
+                early
+                    .try_complete(&ctx, &html.as_bytes()[..len])
+                    .map(|post| (len, post))
+            })
+            .expect("a complete reel stops before the end of the page");
+
+        assert!(stopped_at < html.len());
+        assert_eq!(format!("{early_post:?}"), format!("{full:?}"));
+    }
+
+    #[test]
+    fn early_stop_completes_when_all_blocks_arrive_in_one_chunk() {
+        use crate::parsers::fixtures::{ctx, page};
+        let html = include_str!("fixtures/reel.html");
+        let path = "reel/1052271451146452";
+        let ctx = ctx();
+        let full = super::parse_reel(&ctx, path, &page(html.into(), path).unwrap()).unwrap();
+
+        let mut early = super::EarlyReel::new(path);
+        let early_post = early
+            .try_complete(&ctx, html.as_bytes())
+            .expect("draining all blocks in a single chunk must complete immediately without waiting for another chunk");
+        assert_eq!(format!("{early_post:?}"), format!("{full:?}"));
     }
 }

@@ -1,9 +1,9 @@
 use crate::error::{FacebedError, FacebedResult};
-use crate::fetch::{get_json_blocks, FetchedPage};
+use crate::fetch::{get_json_blocks, EarlyFetch, FetchedPage};
 use crate::jq;
 use crate::parsers::util::{
-    author_avatar_in_node, author_handle_in_node, author_id_in_node, human_format,
-    top_reactions_from_feedback, val_str_at,
+    author_avatar_in_node, author_handle_in_node, author_id_in_node, contains_bytes, human_format,
+    top_reactions_from_feedback, val_str_at, JsonBlockScanner,
 };
 use crate::parsers::{single_photo, ParsedPost, Parser, ParserCtx};
 use serde_json::Value;
@@ -12,18 +12,82 @@ pub struct PhotocomParser;
 
 impl Parser for PhotocomParser {
     async fn process(&self, ctx: &ParserCtx, post_path: &str) -> FacebedResult<ParsedPost> {
-        let page = ctx.fetcher.fetch(post_path).await?;
-        parse_page(post_path, &page)
+        let mut early = EarlyPhotocom::new(post_path);
+        match ctx
+            .fetcher
+            .fetch_until_with(post_path, None, |bytes| early.try_complete(bytes))
+            .await?
+        {
+            EarlyFetch::Early(post) => Ok(post),
+            EarlyFetch::Full(page) => parse_page(post_path, &page),
+        }
+    }
+}
+
+/// Zero-refetch early stop for `?type=3` image-in-comment pages. Never stops
+/// early on the single-photo fallback, because an `attached_comment` block may
+/// arrive later; plain album photos read to EOF and fall back as before.
+struct EarlyPhotocom<'a> {
+    post_path: &'a str,
+    scanner: JsonBlockScanner,
+    has_content: bool,
+    has_reactions: bool,
+    tries_left: u8,
+}
+
+impl<'a> EarlyPhotocom<'a> {
+    const MAX_TRIES: u8 = 4;
+
+    fn new(post_path: &'a str) -> Self {
+        Self {
+            post_path,
+            scanner: JsonBlockScanner::default(),
+            has_content: false,
+            has_reactions: false,
+            tries_left: Self::MAX_TRIES,
+        }
+    }
+
+    fn try_complete(&mut self, prefix: &[u8]) -> Option<ParsedPost> {
+        let mut saw_relevant = false;
+        self.scanner.drain_completed_blocks(prefix, |block| {
+            if !contains_bytes(block, b"attached_comment") {
+                return;
+            }
+            if contains_bytes(block, b"unified_reactors") {
+                self.has_reactions = true;
+            } else {
+                self.has_content = true;
+            }
+            saw_relevant = true;
+        });
+        if !saw_relevant || !self.has_content || !self.has_reactions || self.tries_left == 0 {
+            return None;
+        }
+        self.tries_left -= 1;
+        let html = String::from_utf8_lossy(prefix).into_owned();
+        let url = crate::url_clean::ensure_absolute(self.post_path);
+        FetchedPage::from_html(url, html, self.post_path, true, false)
+            .and_then(|page| parse_photocom_only(&page))
+            .ok()
+            .flatten()
     }
 }
 
 pub(crate) fn parse_page(post_path: &str, page: &FetchedPage) -> FacebedResult<ParsedPost> {
-    let html = page.document();
-    let blocks = get_json_blocks(html, true);
     // `type=3` also tags plain album photos (`photo.php?fbid=..&set=a.<album>`).
     // Those pages carry no attached comment; embed them as a single photo.
+    match parse_photocom_only(page)? {
+        Some(post) => Ok(post),
+        None => single_photo::parse_page(post_path, page),
+    }
+}
+
+fn parse_photocom_only(page: &FetchedPage) -> FacebedResult<Option<ParsedPost>> {
+    let html = page.document();
+    let blocks = get_json_blocks(html, true);
     let Some(content) = get_content_node(&blocks) else {
-        return single_photo::parse_page(post_path, page);
+        return Ok(None);
     };
     let data = content
         .get("data")
@@ -66,7 +130,7 @@ pub(crate) fn parse_page(post_path: &str, page: &FetchedPage) -> FacebedResult<P
         .map(top_reactions_from_feedback)
         .unwrap_or_default();
 
-    Ok(ParsedPost {
+    Ok(Some(ParsedPost {
         author_name: format!("{} (💬)", owner_name),
         author_id: author_id_in_node(owner),
         author_handle: author_handle_in_node(owner),
@@ -83,7 +147,7 @@ pub(crate) fn parse_page(post_path: &str, page: &FetchedPage) -> FacebedResult<P
         shares: "null".into(),
         video_links: Vec::new(),
         thumbnail: None,
-    })
+    }))
 }
 
 fn get_content_node(blocks: &[Value]) -> Option<Value> {
@@ -184,5 +248,36 @@ mod tests {
             "result": {"data": {"attached_comment": null, "owner": {"name": "Page"}}}
         })];
         assert!(get_content_node(&blocks).is_none());
+    }
+
+    #[test]
+    fn early_photocom_stops_on_attached_comment_and_never_on_album_fallback() {
+        let path = "photo.php?fbid=1&set=a.2&type=3";
+        // Plain album photo has no attached_comment -> EarlyPhotocom must not stop early.
+        let album_html = include_str!("fixtures/album_photo.html");
+        let mut album_early = super::EarlyPhotocom::new(path);
+        assert!(album_early.try_complete(album_html.as_bytes()).is_none());
+
+        // Real photocom stops before trailing blocks and matches full parse.
+        let b1 = r#"<script type="application/json" data-content-len="200" data-sjs>{"attached_comment":{},"result":{"data":{"attached_comment":{"preferred_body":{"text":"nice"}},"created_time":1750000000,"owner":{"id":"55","name":"Commenter"}}}}</script>"#;
+        let b2 = r#"<script type="application/json" data-content-len="210" data-sjs>{"attached_comment":{},"unified_reactors":{"count":5},"currMedia":{"image":{"uri":"https://img.example/c.jpg"},"attached_comment":{"feedback":{"url":"https://www.facebook.com/c"}}}}</script>"#;
+        let trailing = r#"<script type="application/json" data-content-len="50" data-sjs>{"extra":true}</script>"#;
+        let html = format!("<html><head></head><body>\n{b1}\n{b2}\n{trailing}\n</body></html>");
+        let full = super::parse_page(
+            path,
+            &crate::parsers::fixtures::page(html.clone(), path).unwrap(),
+        )
+        .unwrap();
+
+        let mut early = super::EarlyPhotocom::new(path);
+        let (stopped_at, early_post) = (1..=html.len())
+            .find_map(|len| {
+                early
+                    .try_complete(&html.as_bytes()[..len])
+                    .map(|post| (len, post))
+            })
+            .expect("photocom must stop before trailing blocks");
+        assert!(stopped_at < html.len() - trailing.len());
+        assert_eq!(format!("{early_post:?}"), format!("{full:?}"));
     }
 }

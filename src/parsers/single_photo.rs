@@ -1,9 +1,9 @@
 use crate::error::{FacebedError, FacebedResult};
-use crate::fetch::{get_json_blocks, FetchedPage};
+use crate::fetch::{get_json_blocks, EarlyFetch, FetchedPage};
 use crate::jq;
 use crate::parsers::util::{
     author_avatar_in_node, author_handle_in_node, author_id_in_node, b64_decode_ascii,
-    interaction_counts_with_reaction_ids, val_str_at,
+    contains_bytes, interaction_counts_with_reaction_ids, val_str_at, JsonBlockScanner,
 };
 use crate::parsers::{ParsedPost, Parser, ParserCtx};
 use crate::url_clean::ensure_absolute;
@@ -13,8 +13,74 @@ pub struct SinglePhotoParser;
 
 impl Parser for SinglePhotoParser {
     async fn process(&self, ctx: &ParserCtx, post_path: &str) -> FacebedResult<ParsedPost> {
-        let page = ctx.fetcher.fetch(post_path).await?;
-        parse_page(post_path, &page)
+        let mut early = EarlySinglePhoto::new(post_path);
+        match ctx
+            .fetcher
+            .fetch_until_with(post_path, None, |bytes| early.try_complete(bytes))
+            .await?
+        {
+            EarlyFetch::Early(post) => Ok(post),
+            EarlyFetch::Full(page) => parse_page(post_path, &page),
+        }
+    }
+}
+
+/// Zero-refetch early stop for `/photo` and `/photo.php` pages. Stops once the
+/// content block and the combined UFI + `prefetch_uris_v2` block have streamed
+/// and `parse_page` succeeds (requiring `prefetch_uris_v2` in the UFI block
+/// avoids stopping early on an unrelated small preload block).
+struct EarlySinglePhoto<'a> {
+    post_path: &'a str,
+    scanner: JsonBlockScanner,
+    has_content: bool,
+    has_interactions_and_image: bool,
+    tries_left: u8,
+}
+
+impl<'a> EarlySinglePhoto<'a> {
+    const MAX_TRIES: u8 = 4;
+
+    fn new(post_path: &'a str) -> Self {
+        Self {
+            post_path,
+            scanner: JsonBlockScanner::default(),
+            has_content: false,
+            has_interactions_and_image: false,
+            tries_left: Self::MAX_TRIES,
+        }
+    }
+
+    fn try_complete(&mut self, prefix: &[u8]) -> Option<ParsedPost> {
+        let mut saw_relevant = false;
+        self.scanner.drain_completed_blocks(prefix, |block| {
+            let content = contains_bytes(block, b"message_preferred_body")
+                && contains_bytes(block, b"container_story");
+            let interactions_and_image =
+                contains_bytes(block, b"comet_ufi_summary_and_actions_renderer")
+                    && contains_bytes(block, b"prefetch_uris_v2");
+            if content {
+                self.has_content = true;
+            }
+            if interactions_and_image {
+                self.has_interactions_and_image = true;
+            }
+            if content || interactions_and_image {
+                saw_relevant = true;
+            }
+        });
+        if !saw_relevant
+            || !self.has_content
+            || !self.has_interactions_and_image
+            || self.tries_left == 0
+        {
+            return None;
+        }
+        self.tries_left -= 1;
+        let html = String::from_utf8_lossy(prefix).into_owned();
+        let url = ensure_absolute(self.post_path);
+        FetchedPage::from_html(url, html, self.post_path, true, false)
+            .and_then(|page| parse_page(self.post_path, &page))
+            .ok()
     }
 }
 
@@ -278,5 +344,27 @@ mod tests {
             longest_post_text(&content),
             "Full caption with every paragraph preserved for Discord."
         );
+    }
+
+    #[test]
+    fn early_single_photo_stops_before_trailing_blocks() {
+        use crate::parsers::fixtures::page;
+        let trailing = "<script type=\"application/json\" data-content-len=\"99\" data-sjs>{\"comments\":[]}</script>\n";
+        let html = include_str!("fixtures/album_photo.html")
+            .replace("</body>", &format!("{trailing}</body>"));
+        let path = "photo.php?fbid=1745486344243984&set=a.358099056316060&type=3";
+        let full = super::parse_page(path, &page(html.clone(), path).unwrap()).unwrap();
+
+        let mut early = super::EarlySinglePhoto::new(path);
+        let (stopped_at, early_post) = (1..=html.len())
+            .find_map(|len| {
+                early
+                    .try_complete(&html.as_bytes()[..len])
+                    .map(|post| (len, post))
+            })
+            .expect("complete single photo must stop before trailing blocks");
+
+        assert!(stopped_at < html.len() - trailing.len());
+        assert_eq!(format!("{early_post:?}"), format!("{full:?}"));
     }
 }

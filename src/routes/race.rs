@@ -21,26 +21,47 @@ const ACCOUNT_HEDGE_AFTER: Duration = Duration::from_millis(3000);
 /// most one hedge round instead of piling multi-MB fetches onto one permit.
 const ATTEMPT_MIN_REMAINING: Duration = Duration::from_millis(3000);
 
-/// Scrape one post, racing cookie accounts (see [`race_identities`]). HTML
-/// and Activity hydration share this; callers hold the fetch permit and
-/// response deadline.
+/// Scrape one post, racing cookie accounts (see [`race_identities`]), and
+/// resolve its optional author handle using the winning identity.
 pub(super) async fn scrape_with_accounts(
     state: &AppState,
     path: &str,
     kind: ParserKind,
 ) -> Result<ParsedPost, FacebedError> {
+    let (mut post, lookup_author_id, winner) = scrape_with_accounts_raw(state, path, kind).await?;
+    if let Some(author_id) = lookup_author_id {
+        if let Some(handle) = ACCOUNT_OVERRIDE
+            .scope(winner, state.ctx.fetcher.resolve_profile_handle(&author_id))
+            .await
+        {
+            post.author_handle = Some(handle);
+        }
+    }
+    Ok(post)
+}
+
+/// Scrape one post without running the optional `profile.php` handle lookup,
+/// returning `(post, lookup_author_id, winning_identity)` so callers can run
+/// the handle lookup in parallel with the video size probe.
+pub(super) async fn scrape_with_accounts_raw(
+    state: &AppState,
+    path: &str,
+    kind: ParserKind,
+) -> Result<(ParsedPost, Option<String>, Option<usize>), FacebedError> {
     let key = scope_key(path);
     let order = account_order(&state.ctx.cookies.load(), key.as_deref());
-    race_identities(state, path, kind, key, order, |identity| {
-        let state = state.clone();
-        let path = path.to_owned();
-        async move {
-            ACCOUNT_OVERRIDE
-                .scope(identity, run_parser(&state, &path, kind))
-                .await
-        }
-    })
-    .await
+    let ((post, lookup_author_id), winner) =
+        race_identities(state, path, kind, key, order, |identity| {
+            let state = state.clone();
+            let path = path.to_owned();
+            async move {
+                ACCOUNT_OVERRIDE
+                    .scope(identity, run_parser(&state, &path, kind))
+                    .await
+            }
+        })
+        .await?;
+    Ok((post, lookup_author_id, winner))
 }
 
 /// Race identities (`Some(account)` or `None` = guest) for one post.
@@ -60,17 +81,18 @@ pub(super) async fn scrape_with_accounts(
 /// limit, login wall. Losing a race is not evidence: private groups fail
 /// everywhere, slow-drips are transient, and "not a member of this group" is
 /// per-scope, which affinity (set for the winner) already handles.
-async fn race_identities<F, Fut>(
+async fn race_identities<T, F, Fut>(
     state: &AppState,
     path: &str,
     kind: ParserKind,
     key: Option<String>,
     order: Vec<Option<usize>>,
     attempt: F,
-) -> Result<ParsedPost, FacebedError>
+) -> Result<(T, Option<usize>), FacebedError>
 where
+    T: Send + 'static,
     F: Fn(Option<usize>) -> Fut,
-    Fut: std::future::Future<Output = Result<ParsedPost, FacebedError>> + Send + 'static,
+    Fut: std::future::Future<Output = Result<T, FacebedError>> + Send + 'static,
 {
     use tokio::time::Instant as TokioInstant;
     let deadline = crate::fetch::RESPONSE_DEADLINE
@@ -158,7 +180,7 @@ where
                             race_ms = race_started.elapsed().as_millis(),
                             "post scraped"
                         );
-                        return Ok(post);
+                        return Ok((post, identity));
                     }
                     Err(e) => {
                         warn!(
@@ -325,7 +347,11 @@ mod tests {
     /// wall. Returns the outcome, the race duration, and the attempt count.
     async fn race_one_slow_account(
         reread_ms: u64,
-    ) -> (Result<ParsedPost, FacebedError>, std::time::Duration, usize) {
+    ) -> (
+        Result<(ParsedPost, Option<usize>), FacebedError>,
+        std::time::Duration,
+        usize,
+    ) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
 
@@ -388,7 +414,7 @@ mod tests {
             tried.lock().unwrap().push(identity);
             async {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                Err(FacebedError::no_data("slow"))
+                Err::<ParsedPost, _>(FacebedError::no_data("slow"))
             }
         };
         let path = "groups/1/posts/2/";

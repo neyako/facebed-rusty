@@ -100,15 +100,6 @@ impl ParserCtx {
     }
 }
 
-pub async fn resolve_facebook_author_handle(ctx: &ParserCtx, mut post: ParsedPost) -> ParsedPost {
-    if post.author_handle.is_none() {
-        if let Some(author_id) = post.author_id.as_deref() {
-            post.author_handle = ctx.fetcher.resolve_profile_handle(author_id).await;
-        }
-    }
-    post
-}
-
 pub fn banned_post(url: &str) -> ParsedPost {
     ParsedPost {
         author_name: "Banned".into(),

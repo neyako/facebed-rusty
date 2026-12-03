@@ -32,7 +32,8 @@ src/
   activity_test.rs        its tests
   error.rs                FacebedError + user-visible codes C / P / U / X (and T for timeouts)
   fetch.rs                Fetcher: HTTP, login-wall check, share resolution, JSON-blob extraction;
-                          fetch_until caps streaming at PARTIAL_STREAM_DEADLINE (4.5s)
+                          fetch_until stops a streaming read once the caller has enough;
+                          posts also cap it at PARTIAL_STREAM_DEADLINE (4.5s)
                           and flags cut prefixes via FetchedPage::was_cut_by_deadline
   jq.rs                   recursive Value walker (first/all/has/enumerate)
   notifier.rs             Discord webhook, fire-and-forget tokio::spawn
@@ -110,7 +111,13 @@ and cookies (`CookieJar::load_strict`: a malformed file or unreadable directory 
 2. Crawler UA gate (`crawler::is_crawler`): non-crawlers get a 301 + `format_redirect_page`.
 3. Share links (`share/...`): Discordbot requests with a usable origin get the Activity
    flow (`share_activity_response`); others resolve via `fetch::resolve_share_link`
-   and re-dispatch on the resolved path. Resolutions are cached 90s.
+   and re-dispatch on the resolved path. Resolutions are cached 90s. The client's
+   redirect policy stops at the hop that leaves `/share/` (`leaves_share_link`, except
+   `/share/[rv]/` follows one intermediate `/story.php` hop before stopping) and at
+   the hop leaving `/profile.php` (`leaves_profile_link`), reading `Location` instead
+   of making Facebook render the target page (+90-500ms). Share-body fallback reads
+   only until `</head>`, and resolved share targets check the canonical Activity cache
+   before scraping.
 4. `url_clean::clean_path` strips tracking params (`fs`, `mibextid`, `rdid`, `share_url`, etc).
 5. Rewrites: `groups/<id>/?multi_permalinks=<post>` → group post,
    `<page>/photos/<slug>/<id>` → `photo.php?fbid=<id>`, `/videos/<id>` → `reel/<id>`,
@@ -125,7 +132,8 @@ and cookies (`CookieJar::load_strict`: a malformed file or unreadable directory 
    - `^/*watch` or `<page>/videos/<id>` → `VideoWatchParser`
    - `is_facebook_url()` (groups/permalink/story/posts/photo) → `JsonPostParser`
    - else → error embed code `C`
-7. `process`: rendered embeds are cached 90s; at most `MAX_INFLIGHT_FETCHES` (16)
+7. `process`: rendered embeds are cached 90s and concurrent requests for the same
+   cache key coalesce via `pending_embeds`; at most `MAX_INFLIGHT_FETCHES` (16)
    scrapes run at once, the rest get a fast 503. The scrape races accounts
    (see Multi-cookie below) under an 8.5s budget (`DISCORD_RESPONSE_BUDGET`, Discord
    gives up at ~10s); past it the timeout embed `[T]` is returned.
@@ -142,11 +150,11 @@ function (`parse_page`, `parse_reel`, `parse_fetched_post`) that tests call dire
 Parsing uses `get_json_blocks` + `jq::first/all/has` to drill into FB's JSON blobs.
 
 - **`JsonPostParser`** (`parsers/json_post.rs`) — default post. Tries `data.comet_ufi_summary_and_actions_renderer`, then `node_v2.comet_sections`, then `node.comet_sections`, then group hoisted feed. Builds a `Story` (`util::Story::from_json`) which recursively handles `attached_story` for shared posts.
-- **`SinglePhotoParser`** (`single_photo.rs`) — `/photo` URLs. Uses `prefetch_uris_v2` for the image.
-- **`PhotocomParser`** (`photocom.rs`) — `?type=3` image-in-comment. Adds `(💬)` suffix to author. FB also puts `type=3` on plain album photos (`set=a.<album>`); no attached comment → reuses the fetched page via `single_photo::parse_page`.
-- **`ReelsParser`** (`reels.rs`) — short-form video. `find_content_node` matches `creation_story` with `short_form_video_context` OR `videoDeliveryResponseFragment` (modern field) OR `videoDeliveryLegacyFields` OR `playable_url`. Owner-with-name found by scanning every block (the rich owner lives in a different block from `creation_story`). Reads the full page every time — the early-stop scanner was removed (2026-08-29): FB moved the marker blocks late (79–92% of body) and any mispredicted stop forced a second full fetch (~1.8s wasted), more than the early stop ever saved.
-- **`VideoWatchParser`** (`video_watch.rs`) — `/watch` and `<page>/videos/<id>` URLs. Generic-watch-feed canonical link → `NoData`.
-- **`StoriesParser`** (`stories.rs`) — Searches blocks for `unified_stories_with_notes.edges[0].node`, pulls `playable_url` (video) or `image.uri` (photo) from `attachments[0].media`. Owner from `bucket.owner.name`. Expired or login-walled story → `NoData` (24h auto-expiry).
+- **`SinglePhotoParser`** (`single_photo.rs`) — `/photo` URLs. Uses `prefetch_uris_v2` for the image. Stops streaming early via `fetch_until_with` (`EarlySinglePhoto`) once content and combined UFI + `prefetch_uris_v2` blocks parse cleanly.
+- **`PhotocomParser`** (`photocom.rs`) — `?type=3` image-in-comment. Adds `(💬)` suffix to author. Stops streaming early (`EarlyPhotocom`) only when an `attached_comment` parses; plain album photos (`set=a.<album>`) read to EOF and reuse the page via `single_photo::parse_page`.
+- **`ReelsParser`** (`reels.rs`) — short-form video. `find_content_node` matches `creation_story` with `short_form_video_context` OR `videoDeliveryResponseFragment` (modern field) OR `videoDeliveryLegacyFields` OR `playable_url`. Owner-with-name found by scanning every block (the rich owner lives in a different block from `creation_story`). Stops reading early (`EarlyReel` via `fetch_until_with`): FB generates the ~3.2 MB page while streaming it, and everything the embed reads lands in the first ~40% (~1.3s) of a ~1.8s read. Once the target's reaction block has streamed, each further block about the reel re-parses the prefix, and the read stops only when `parse_reel` succeeds with reactions, date, thumbnail and avatar all filled; otherwise it reads to the end. Matched the full-page result on 18/18 prod reels (2026-12-03). The earlier byte-marker scanner (removed 2026-08-29) stopped on markers alone and a failed parse cost a second full fetch; this one never refetches.
+- **`VideoWatchParser`** (`video_watch.rs`) — `/watch` and `<page>/videos/<id>` URLs. Generic-watch-feed canonical link → `NoData`. Stops streaming early (`EarlyWatch`) only when target-bound content, media, owner, thumbnail and date all match the requested video id; otherwise reads to EOF.
+- **`StoriesParser`** (`stories.rs`) — Searches blocks for `unified_stories_with_notes.edges[0].node`, pulls `playable_url` (video) or `image.uri` (photo) from `attachments[0].media`. Owner from `bucket.owner.name`. Stops streaming early (`EarlyStory`) only when a bucket matching the URL's `<author_id>` parses cleanly; otherwise reads to EOF. Expired or login-walled story → `NoData` (24h auto-expiry).
 - **`CommentParser`** (`comment.rs`) — `?comment_id=` permalinks. Finds the comment node by `legacy_fbid`, `comment_id=` inside url fields, or base64-decoding node `id` (`comment:<post>_<id>`). Author rendered as `Name (💬)`; media via the shared `images_from_post`/`video_link_in_node` probes. Comment not server-rendered → `NoData` `(ccn)` and routes re-dispatches the stripped path.
 
 ### Video URL extraction (parsers/util.rs::video_link_in_node)
@@ -158,11 +166,12 @@ Multi-strategy probe, in order:
 
 Adding a new FB schema variant? Add a probe to this function — every parser uses it.
 
-### Video size probe (routes/mod.rs::render_with_size_check)
+### Video size probe and author-handle lookup (routes/mod.rs::resolve_and_render)
 
 `head_content_length` HEADs the video URL (~0.6s) to catch >25 MB files Discord's
-media proxy refuses to inline. Skipped once the request is older than
-`VIDEO_PROBE_SKIP_AFTER` (6s) — past that the crawler budget matters more than
+media proxy refuses to inline, running concurrently with the optional `profile.php`
+author-handle lookup after the account race wins. Skipped once the request is older
+than `VIDEO_PROBE_SKIP_AFTER` (6s) — past that the crawler budget matters more than
 the oversize fallback; skipping behaves like a missing Content-Length header
 (render inline, let Discord try).
 

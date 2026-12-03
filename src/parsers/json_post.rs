@@ -1,10 +1,10 @@
 use crate::error::{FacebedError, FacebedResult};
-use crate::fetch::{FetchedPage, JsonBlockText};
+use crate::fetch::{FetchedPage, JsonBlockText, PARTIAL_STREAM_DEADLINE};
 use crate::jq;
 use crate::parsers::util::{
     contains_bytes, interaction_counts_with_reaction_ids, JsonBlockScanner, Story,
 };
-use crate::parsers::{banned_post, ParsedPost, Parser, ParserCtx};
+use crate::parsers::{banned_post, ParsedPost, ParserCtx};
 use crate::url_clean::{self, ensure_absolute};
 use regex::Regex;
 use serde_json::Value;
@@ -18,8 +18,16 @@ struct ParsedPostDraft {
     unresolved_author_id: Option<String>,
 }
 
-impl Parser for JsonPostParser {
-    async fn process(&self, ctx: &ParserCtx, post_path: &str) -> FacebedResult<ParsedPost> {
+impl JsonPostParser {
+    /// Scrape and parse a post without running the optional `profile.php`
+    /// author-handle lookup yet. Returns `(post, unresolved_author_id)` so the
+    /// caller can run the lookup after the account race wins and in parallel
+    /// with the video size probe.
+    pub(crate) async fn process_draft(
+        &self,
+        ctx: &ParserCtx,
+        post_path: &str,
+    ) -> FacebedResult<(ParsedPost, Option<String>)> {
         let post_id = extract_post_id(post_path);
         let partial_mode = post_id.as_deref().and_then(partial_fetch_mode);
         if let Some(mode) = partial_mode {
@@ -29,10 +37,16 @@ impl Parser for JsonPostParser {
             {
                 let page = ctx
                     .fetcher
-                    .fetch_until(post_path, |bytes| match &mode {
-                        PartialFetchMode::PostId => scanner.found_match(bytes, &pid),
-                        PartialFetchMode::PermalinkNode => scanner.found_permalink_target(bytes),
-                    })
+                    .fetch_until(
+                        post_path,
+                        Some(PARTIAL_STREAM_DEADLINE),
+                        |bytes| match &mode {
+                            PartialFetchMode::PostId => scanner.found_match(bytes, &pid),
+                            PartialFetchMode::PermalinkNode => {
+                                scanner.found_permalink_target(bytes)
+                            }
+                        },
+                    )
                     .await?;
                 match parse_page(ctx, post_path, post_id.as_deref(), &page) {
                     Ok(draft) => partial_draft = Some(draft),
@@ -56,25 +70,16 @@ impl Parser for JsonPostParser {
                 }
             }
             if let Some(draft) = partial_draft {
-                return Ok(resolve_author_handle(ctx, draft).await);
+                return Ok((draft.post, draft.unresolved_author_id));
             }
         }
 
-        let parsed = {
+        let draft = {
             let page = ctx.fetcher.fetch(post_path).await?;
-            parse_page(ctx, post_path, post_id.as_deref(), &page)
+            parse_page(ctx, post_path, post_id.as_deref(), &page)?
         };
-        Ok(resolve_author_handle(ctx, parsed?).await)
+        Ok((draft.post, draft.unresolved_author_id))
     }
-}
-
-async fn resolve_author_handle(ctx: &ParserCtx, mut draft: ParsedPostDraft) -> ParsedPost {
-    if let Some(author_id) = draft.unresolved_author_id {
-        if let Some(handle) = ctx.fetcher.resolve_profile_handle(&author_id).await {
-            draft.post.author_handle = Some(handle);
-        }
-    }
-    draft.post
 }
 
 pub(crate) fn parse_fetched_post(
