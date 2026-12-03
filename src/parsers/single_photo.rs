@@ -64,7 +64,9 @@ impl<'a> EarlySinglePhoto<'a> {
                 && contains_bytes(block, b"container_story");
             let interactions = contains_bytes(block, b"comet_ufi_summary_and_actions_renderer");
             let media = contains_bytes(block, b"currMedia")
-                && contains_bytes(block, b"\"image\"")
+                && (contains_bytes(block, b"\"image\"")
+                    || contains_bytes(block, b"\"viewer_image\"")
+                    || contains_bytes(block, b"\"photo_image\""))
                 && target_id.is_none_or(|id| contains_bytes(block, id.as_bytes()));
             if content {
                 self.has_content = true;
@@ -105,7 +107,7 @@ pub(crate) fn parse_page(post_path: &str, page: &FetchedPage) -> FacebedResult<P
 fn parse_page_inner(
     post_path: &str,
     page: &FetchedPage,
-    allow_prefetch_fallback: bool,
+    allow_fallbacks: bool,
 ) -> FacebedResult<ParsedPost> {
     let html = page.document();
     let blocks = get_json_blocks(html, true);
@@ -141,14 +143,10 @@ fn parse_page_inner(
         .collect::<Vec<_>>();
     let (likes, cmts, shares, top_reaction_ids) =
         interaction_counts_with_reaction_ids(&interaction, &interaction_refs)?;
-    let target_id = photo_id_from_path(post_path).or_else(|| {
-        content_node
-            .get("id")
-            .map(crate::parsers::util::val_str)
-            .filter(|id| !id.is_empty())
-    });
-    let image = get_single_image(&blocks, target_id.as_deref(), allow_prefetch_fallback)
-        .ok_or_else(|| {
+    let target_id = photo_id_from_path(post_path)
+        .or_else(|| content_node.get("id").and_then(numeric_id_from_value));
+    let image =
+        get_single_image(&blocks, target_id.as_deref(), allow_fallbacks).ok_or_else(|| {
             FacebedError::parse_with(
                 "cannot find single image",
                 page.html.clone(),
@@ -243,6 +241,16 @@ fn creation_story_post_id(content_node: &Value) -> Option<String> {
     (!id.is_empty() && id.chars().all(|c| c.is_ascii_digit())).then(|| id.to_owned())
 }
 
+fn numeric_id_from_value(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) if !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()) => {
+            Some(s.clone())
+        }
+        Value::Number(n) => n.as_u64().map(|id| id.to_string()),
+        _ => None,
+    }
+}
+
 fn photo_id_from_path(post_path: &str) -> Option<String> {
     let url = Url::parse(&ensure_absolute(post_path)).ok()?;
     url.query_pairs()
@@ -292,7 +300,11 @@ fn media_image_uri(media: &Value) -> Option<String> {
     None
 }
 
-fn get_curr_media_image(blocks: &[Value], target_id: Option<&str>) -> Option<String> {
+fn get_curr_media_image(
+    blocks: &[Value],
+    target_id: Option<&str>,
+    allow_fallbacks: bool,
+) -> Option<String> {
     if let Some(target_id) = target_id {
         for bloc in blocks {
             for media in jq::all(bloc, "currMedia") {
@@ -306,9 +318,12 @@ fn get_curr_media_image(blocks: &[Value], target_id: Option<&str>) -> Option<Str
                 }
             }
         }
+        if !allow_fallbacks {
+            return None;
+        }
         for bloc in blocks {
             for media in jq::all(bloc, "currMedia") {
-                if media.get("id").is_none() {
+                if media.get("id").is_none_or(Value::is_null) {
                     if let Some(uri) = media_image_uri(media) {
                         return Some(uri);
                     }
@@ -318,6 +333,9 @@ fn get_curr_media_image(blocks: &[Value], target_id: Option<&str>) -> Option<Str
         return None;
     }
 
+    if !allow_fallbacks {
+        return None;
+    }
     for bloc in blocks {
         for media in jq::all(bloc, "currMedia") {
             if let Some(uri) = media_image_uri(media) {
@@ -328,14 +346,26 @@ fn get_curr_media_image(blocks: &[Value], target_id: Option<&str>) -> Option<Str
     None
 }
 
-fn prefetch_photo_in_block(bloc: &Value) -> Option<String> {
+fn block_has_target_curr_media(bloc: &Value, target_id: Option<&str>) -> bool {
+    let Some(target_id) = target_id else {
+        return false;
+    };
+    !jq::has(bloc, &["message_preferred_body"])
+        && !jq::has(bloc, &["comet_ufi_summary_and_actions_renderer"])
+        && jq::all(bloc, "currMedia").into_iter().any(|media| {
+            media
+                .get("id")
+                .is_some_and(|id| value_matches_id(id, target_id))
+        })
+}
+
+fn prefetch_photo_in_block(bloc: &Value, accept: impl Fn(&str) -> bool) -> Option<String> {
     for prefetch in jq::all(bloc, "prefetch_uris_v2") {
         let Some(entries) = prefetch.as_array() else {
             continue;
         };
         for entry in entries {
-            if let Some(uri) = val_str_at(entry, "uri").filter(|uri| is_usable_prefetch_photo(uri))
-            {
+            if let Some(uri) = val_str_at(entry, "uri").filter(|uri| accept(uri)) {
                 return Some(uri.to_owned());
             }
         }
@@ -346,26 +376,27 @@ fn prefetch_photo_in_block(bloc: &Value) -> Option<String> {
 fn get_single_image(
     blocks: &[Value],
     target_id: Option<&str>,
-    allow_prefetch_fallback: bool,
+    allow_fallbacks: bool,
 ) -> Option<String> {
-    if let Some(uri) = get_curr_media_image(blocks, target_id) {
+    if let Some(uri) = get_curr_media_image(blocks, target_id, allow_fallbacks) {
         return Some(uri);
     }
-    if !allow_prefetch_fallback {
+    if !allow_fallbacks {
         return None;
     }
-    // Prefer prefetch entries outside the content sidebar block (whose
-    // prefetch_uris_v2 carries the privacy icon and author avatar).
+    // Prefer a prefetch entry from the target `currMedia` block itself (which
+    // also preserves profile photos under `-1` buckets without pulling author
+    // avatars from the content sidebar or stickers/photos from UFI comments).
     for bloc in blocks {
-        if jq::has(bloc, &["prefetch_uris_v2"]) && !jq::has(bloc, &["message_preferred_body"]) {
-            if let Some(uri) = prefetch_photo_in_block(bloc) {
+        if jq::has(bloc, &["prefetch_uris_v2"]) && block_has_target_curr_media(bloc, target_id) {
+            if let Some(uri) = prefetch_photo_in_block(bloc, |uri| !is_static_ui_asset(uri)) {
                 return Some(uri);
             }
         }
     }
     for bloc in blocks {
         if jq::has(bloc, &["prefetch_uris_v2"]) {
-            if let Some(uri) = prefetch_photo_in_block(bloc) {
+            if let Some(uri) = prefetch_photo_in_block(bloc, is_usable_prefetch_photo) {
                 return Some(uri);
             }
         }
@@ -462,23 +493,128 @@ mod tests {
     }
 
     #[test]
-    fn early_single_photo_waits_for_curr_media_before_stopping() {
+    fn profile_photo_preserved_via_curr_media_and_target_curr_media_prefetch() {
+        let profile_uri = "https://scontent-sea5-1.xx.fbcdn.net/v/t39.30808-1/profile-photo.jpg";
+        let blocks = vec![
+            json!({
+                "comet_ufi_summary_and_actions_renderer": {},
+                "extensions": {
+                    "prefetch_uris_v2": [
+                        {"uri": "https://scontent-sea5-1.xx.fbcdn.net/v/t39.30808-6/comment-photo.jpg"}
+                    ]
+                }
+            }),
+            json!({
+                "result": {
+                    "data": {
+                        "currMedia": {
+                            "id": "555",
+                            "__typename": "Photo",
+                            "image": {"uri": profile_uri}
+                        }
+                    }
+                }
+            }),
+        ];
+        assert_eq!(
+            get_single_image(&blocks, Some("555"), true).as_deref(),
+            Some(profile_uri)
+        );
+
+        // Even if currMedia lacks an inline image, its target-bound prefetch_uris_v2
+        // beats a larger UFI block's comment photo and preserves `-1` profile photos.
+        let prefetch_only = vec![
+            blocks[0].clone(),
+            json!({
+                "result": {
+                    "data": {"currMedia": {"id": "555", "__typename": "Photo"}},
+                    "extensions": {"prefetch_uris_v2": [{"uri": profile_uri}]}
+                }
+            }),
+        ];
+        assert_eq!(
+            get_single_image(&prefetch_only, Some("555"), true).as_deref(),
+            Some(profile_uri)
+        );
+    }
+
+    #[test]
+    fn prefetch_fallback_preserves_size_order_when_content_block_has_real_photo() {
+        let blocks = vec![
+            json!({
+                "message_preferred_body": {"text": "caption"},
+                "container_story": {},
+                "extensions": {
+                    "prefetch_uris_v2": [
+                        {"uri": "https://static.xx.fbcdn.net/rsrc.php/y4/r/vmLKgIYWGyK.webp"},
+                        {"uri": "https://scontent-sea5-1.xx.fbcdn.net/v/t39.30808-6/content-photo.jpg"}
+                    ]
+                }
+            }),
+            json!({
+                "comet_ufi_summary_and_actions_renderer": {},
+                "extensions": {
+                    "prefetch_uris_v2": [
+                        {"uri": "https://scontent-sea5-1.xx.fbcdn.net/v/t39.30808-6/smaller-ufi-comment.jpg"}
+                    ]
+                }
+            }),
+        ];
+        assert_eq!(
+            get_single_image(&blocks, Some("123"), true).as_deref(),
+            Some("https://scontent-sea5-1.xx.fbcdn.net/v/t39.30808-6/content-photo.jpg")
+        );
+    }
+
+    #[test]
+    fn non_numeric_fbid_and_null_or_relay_content_id_do_not_break_curr_media() {
+        use crate::parsers::fixtures::page;
+        for content_id in ["null", "\"UzpfSTEyMzQ6NTY3OA==\""] {
+            let path = "photo.php?fbid=pfbid02abc&set=a.1";
+            let html = format!(
+                r#"<html><head></head><body>
+<script type="application/json" data-content-len="70000" data-sjs>{{"result":{{"data":{{"id":{content_id},"container_story":{{"id":"999"}},"created_time":1790059466,"message_preferred_body":{{"text":"caption"}},"owner":{{"id":"1","name":"Page"}}}}}}}}</script>
+<script type="application/json" data-content-len="170000" data-sjs>{{"result":{{"data":{{"comet_ufi_summary_and_actions_renderer":{{"feedback":{{"subscription_target_id":"999","reaction_count":{{"count":5}},"total_comment_count":1,"share_count":{{"count":2}}}}}}}}}}}}</script>
+<script type="application/json" data-content-len="30000" data-sjs>{{"result":{{"data":{{"currMedia":{{"id":"1745486344243984","__typename":"Photo","image":{{"uri":"https://scontent-sea5-1.xx.fbcdn.net/v/t39.30808-6/real.jpg"}}}}}}}}}}</script>
+</body></html>"#
+            );
+            // Early stop must not fire without a numeric target id.
+            let mut early = super::EarlySinglePhoto::new(path);
+            assert!(early.try_complete(html.as_bytes()).is_none());
+
+            // Full parse still recovers the photo from currMedia.
+            let post = super::parse_page(path, &page(html, path).unwrap()).unwrap();
+            assert_eq!(
+                post.image_links,
+                vec!["https://scontent-sea5-1.xx.fbcdn.net/v/t39.30808-6/real.jpg"]
+            );
+        }
+    }
+
+    #[test]
+    fn early_single_photo_waits_for_target_id_curr_media_over_idless_decoy() {
         let path = "photo.php?fbid=1745486344243984&set=a.358099056316060";
         let content = r#"<script type="application/json" data-content-len="70000" data-sjs>{"result":{"data":{"id":"1745486344243984","container_story":{},"created_time":1790059466,"message_preferred_body":{"text":"caption"},"owner":{"id":"1","name":"Page"}},"extensions":{"prefetch_uris_v2":[{"uri":"https://static.xx.fbcdn.net/rsrc.php/y4/r/vmLKgIYWGyK.webp"}]}}}</script>"#;
         let ufi = r#"<script type="application/json" data-content-len="170000" data-sjs>{"result":{"data":{"comet_ufi_summary_and_actions_renderer":{"feedback":{"subscription_target_id":"1745486344243984","reaction_count":{"count":5},"total_comment_count":1,"share_count":{"count":2}}}},"extensions":{"prefetch_uris_v2":[{"uri":"https://scontent-sea5-1.xx.fbcdn.net/v/t39.30808-6/comment-photo.jpg"}]}}}</script>"#;
+        let idless_decoy = r#"<script type="application/json" data-content-len="35000" data-sjs>{"variables":{"nodeID":"1745486344243984"},"result":{"data":{"currMedia":{"__typename":"Photo","image":{"uri":"https://scontent-sea5-1.xx.fbcdn.net/v/t39.30808-6/decoy.jpg"}}}}}</script>"#;
         let curr_media = r#"<script type="application/json" data-content-len="30000" data-sjs>{"result":{"data":{"currMedia":{"id":"1745486344243984","__typename":"Photo","image":{"uri":"https://scontent-sea5-1.xx.fbcdn.net/v/t39.30808-6/real-photo.jpg"}}}}}</script>"#;
         let trailing = r#"<script type="application/json" data-content-len="99" data-sjs>{"comments":[]}</script>"#;
-        let before_media = format!("<html><head></head><body>\n{content}\n{ufi}\n");
-        let full_html = format!("{before_media}{curr_media}\n{trailing}\n</body></html>");
+        let before_decoy = format!("<html><head></head><body>\n{content}\n{ufi}\n");
+        let after_decoy = format!("{before_decoy}{idless_decoy}\n");
+        let full_html = format!("{after_decoy}{curr_media}\n{trailing}\n</body></html>");
 
         let mut early = super::EarlySinglePhoto::new(path);
         assert!(
-            early.try_complete(before_media.as_bytes()).is_none(),
+            early.try_complete(before_decoy.as_bytes()).is_none(),
             "must not stop early on prefetch_uris_v2 before currMedia arrives"
+        );
+        assert!(
+            early.try_complete(after_decoy.as_bytes()).is_none(),
+            "must not stop early on an id-less currMedia decoy"
         );
         let post = early
             .try_complete(&full_html.as_bytes()[..full_html.len() - trailing.len() - 15])
-            .expect("must stop once currMedia arrives");
+            .expect("must stop once id-matched currMedia arrives");
         assert_eq!(
             post.image_links,
             vec!["https://scontent-sea5-1.xx.fbcdn.net/v/t39.30808-6/real-photo.jpg"]
