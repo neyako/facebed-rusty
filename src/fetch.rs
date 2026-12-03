@@ -153,6 +153,11 @@ impl Fetcher {
         let client = Client::builder()
             .gzip(true)
             .brotli(true)
+            .http2_adaptive_window(true)
+            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+            .http2_keep_alive_timeout(Duration::from_secs(10))
+            .http2_keep_alive_while_idle(true)
+            .pool_idle_timeout(Duration::from_secs(120))
             .connect_timeout(Duration::from_secs(5))
             // Generous on purpose: FB throttles some 3–6 MB pages to
             // ~0.25 MB/s; timing out mid-body turns a classifiable page
@@ -161,7 +166,9 @@ impl Fetcher {
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= 10 {
                     attempt.error("too many redirects")
-                } else if leaves_share_link(attempt.previous().last(), attempt.url()) {
+                } else if leaves_share_link(attempt.previous(), attempt.url())
+                    || leaves_profile_link(attempt.previous().last(), attempt.url())
+                {
                     attempt.stop()
                 } else {
                     attempt.follow()
@@ -420,6 +427,9 @@ impl Fetcher {
             .send()
             .await
             .ok()?;
+        if let Some(target) = redirect_target(&response) {
+            return profile_handle_from_url(&target);
+        }
         response
             .status()
             .is_success()
@@ -696,18 +706,27 @@ async fn resolve_share_link_body(
         account_index,
         "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
     );
-    let resp = req.send().await?;
+    let mut resp = req.send().await?;
     let response_ms = started.elapsed().as_millis();
     let status = resp.status();
-    let final_url = redirect_target(&resp).unwrap_or_else(|| resp.url().to_string());
+    let stopped_redirect = redirect_target(&resp);
+    let final_url = stopped_redirect
+        .clone()
+        .unwrap_or_else(|| resp.url().to_string());
     let read_started = Instant::now();
-    let body = resp.text().await?;
+    let body = if stopped_redirect.is_some() {
+        String::new()
+    } else {
+        read_head_bytes(&mut resp).await?
+    };
     let read_ms = read_started.elapsed().as_millis();
 
     // Prefer og:url / link[rel=canonical] from the response body — that
     // value is the page's own declared canonical path, not just wherever
     // the redirect chain happened to land.
-    let canonical = extract_canonical_url(&body);
+    let canonical = (!body.is_empty())
+        .then(|| extract_canonical_url(&body))
+        .flatten();
 
     let resolved = match canonical {
         Some(u) => u,
@@ -800,11 +819,68 @@ async fn resolve_share_link_head(
 /// Redirect policy test: the hop that leaves a `/share/` link for the post it
 /// points at. Resolution only needs that `Location`; following it would make
 /// Facebook render the whole post page (+90-300ms) just to be thrown away.
-fn leaves_share_link(from: Option<&Url>, to: &Url) -> bool {
+///
+/// Exception: `/share/r/` and `/share/v/` frequently hop through `/story.php`
+/// before redirecting to `/reel/<id>/` or `/watch`. Follow that intermediate
+/// `/story.php` hop, then stop on the hop leaving `/story.php` so share
+/// resolution lands on the real video/reel URL without rendering it.
+fn leaves_share_link(previous: &[Url], to: &Url) -> bool {
     let is_share = |url: &Url| {
         url.host_str().is_some_and(is_facebook_page_host) && url.path().starts_with("/share/")
     };
-    from.is_some_and(is_share) && !is_share(to)
+    let is_share_video_or_reel = |url: &Url| {
+        url.host_str().is_some_and(is_facebook_page_host)
+            && (url.path().starts_with("/share/r/") || url.path().starts_with("/share/v/"))
+    };
+    let is_story_php = |url: &Url| {
+        url.host_str().is_some_and(is_facebook_page_host)
+            && url.path().trim_end_matches('/') == "/story.php"
+    };
+    let Some(from) = previous.last() else {
+        return false;
+    };
+    if is_share(from) && !is_share(to) {
+        return !(is_share_video_or_reel(from) && is_story_php(to));
+    }
+    is_story_php(from) && previous.first().is_some_and(is_share_video_or_reel) && !is_story_php(to)
+}
+
+/// Redirect policy test: the hop that leaves `/profile.php` for the account's
+/// vanity handle URL. [`Fetcher::fetch_profile_handle`] only needs `Location`;
+/// following it makes Facebook render the whole profile page (+300-500ms),
+/// often blowing `PROFILE_LOOKUP_BUDGET` just to read the final URL.
+fn leaves_profile_link(from: Option<&Url>, to: &Url) -> bool {
+    let is_profile = |url: &Url| {
+        url.host_str().is_some_and(is_facebook_page_host)
+            && url.path().trim_end_matches('/') == "/profile.php"
+    };
+    from.is_some_and(is_profile) && !is_profile(to)
+}
+
+/// Read at most `SHARE_BODY_HEAD_CAP` bytes from a share-resolution response,
+/// stopping as soon as `</head>` arrives. `extract_canonical_url` only inspects
+/// `<link rel="canonical">` and `<meta property="og:url">` in `<head>`, so
+/// draining the 2-5 MB body after `</head>` is pure waste.
+const SHARE_BODY_HEAD_CAP: usize = 384 * 1024;
+
+async fn read_head_bytes(resp: &mut reqwest::Response) -> FacebedResult<String> {
+    let mut body = Vec::new();
+    let mut scan_from = 0usize;
+    while let Some(chunk) = resp.chunk().await? {
+        body.extend_from_slice(&chunk);
+        if find_head_end(&body[scan_from..]).is_some() || body.len() >= SHARE_BODY_HEAD_CAP {
+            break;
+        }
+        scan_from = body.len().saturating_sub(6);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+fn find_head_end(bytes: &[u8]) -> Option<usize> {
+    const NEEDLE: &[u8] = b"</head>";
+    bytes
+        .windows(NEEDLE.len())
+        .position(|w| w.eq_ignore_ascii_case(NEEDLE))
 }
 
 /// Where a redirect stopped by [`leaves_share_link`] was headed.
@@ -1180,9 +1256,9 @@ pub fn get_json_blocks(html: &Html, sort: bool) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::{
-        cookie_probe_blocked_reason, extract_account_name, facebook_path_from_url,
+        cookie_probe_blocked_reason, extract_account_name, facebook_path_from_url, find_head_end,
         head_target_usable, is_group_landing_target, is_login_wall, is_named_handle,
-        is_post_like_share_target, leaves_share_link, profile_handle_from_url,
+        is_post_like_share_target, leaves_profile_link, leaves_share_link, profile_handle_from_url,
         share_resolution_usable, ResolvedShare,
     };
     use scraper::Html;
@@ -1282,22 +1358,61 @@ mod tests {
     fn redirects_stop_only_where_a_share_link_exits() {
         let url = |s: &str| url::Url::parse(s).unwrap();
         let share = url("https://www.facebook.com/share/p/1G39pVFcK8/");
+        let share_r = url("https://www.facebook.com/share/r/1EJ4fNGZCV/");
+        let share_v = url("https://www.facebook.com/share/v/1TsArKrf6U/");
+        let story = url("https://www.facebook.com/story.php?story_fbid=123&id=456");
+        let reel = url("https://www.facebook.com/reel/982621564605492/");
         let post = url("https://www.facebook.com/groups/1/permalink/2/?rdid=x");
 
-        assert!(leaves_share_link(Some(&share), &post));
+        assert!(leaves_share_link(std::slice::from_ref(&share), &post));
         assert!(!leaves_share_link(
-            Some(&share),
+            std::slice::from_ref(&share),
             &url("https://m.facebook.com/share/p/1G39pVFcK8/")
         ));
         assert!(!leaves_share_link(
-            Some(&post),
+            std::slice::from_ref(&post),
             &url("https://www.facebook.com/login/")
         ));
         assert!(!leaves_share_link(
-            Some(&url("https://evil.example/share/p/x/")),
+            &[url("https://evil.example/share/p/x/")],
             &post
         ));
-        assert!(!leaves_share_link(None, &post));
+        assert!(!leaves_share_link(&[], &post));
+        // /share/r/ and /share/v/ follow an intermediate /story.php hop, then
+        // stop when /story.php redirects to the real reel/video URL.
+        assert!(!leaves_share_link(std::slice::from_ref(&share_r), &story));
+        assert!(!leaves_share_link(std::slice::from_ref(&share_v), &story));
+        assert!(leaves_share_link(&[share_r, story.clone()], &reel));
+        assert!(leaves_share_link(&[share_v, story], &reel));
+    }
+
+    #[test]
+    fn redirects_stop_only_where_a_profile_link_exits() {
+        let url = |s: &str| url::Url::parse(s).unwrap();
+        let profile = url("https://www.facebook.com/profile.php?id=100069776410903");
+        let vanity = url("https://www.facebook.com/tintucvtv24/");
+
+        assert!(leaves_profile_link(Some(&profile), &vanity));
+        assert!(!leaves_profile_link(
+            Some(&profile),
+            &url("https://m.facebook.com/profile.php?id=100069776410903")
+        ));
+        assert!(!leaves_profile_link(
+            Some(&vanity),
+            &url("https://www.facebook.com/login/")
+        ));
+        assert!(!leaves_profile_link(
+            Some(&url("https://evil.example/profile.php?id=1")),
+            &vanity
+        ));
+        assert!(!leaves_profile_link(None, &vanity));
+    }
+
+    #[test]
+    fn find_head_end_matches_case_insensitively() {
+        assert_eq!(find_head_end(b"<html><head></head><body>"), Some(12));
+        assert_eq!(find_head_end(b"<html><HEAD></HEAD>"), Some(12));
+        assert_eq!(find_head_end(b"<html><head><meta>"), None);
     }
 
     #[test]

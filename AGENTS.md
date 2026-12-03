@@ -112,9 +112,12 @@ and cookies (`CookieJar::load_strict`: a malformed file or unreadable directory 
 3. Share links (`share/...`): Discordbot requests with a usable origin get the Activity
    flow (`share_activity_response`); others resolve via `fetch::resolve_share_link`
    and re-dispatch on the resolved path. Resolutions are cached 90s. The client's
-   redirect policy stops at the hop that leaves `/share/` (`leaves_share_link`) and
-   resolution reads that `Location`: following it would make Facebook render the
-   whole post page just to be thrown away (+90-300ms).
+   redirect policy stops at the hop that leaves `/share/` (`leaves_share_link`, except
+   `/share/[rv]/` follows one intermediate `/story.php` hop before stopping) and at
+   the hop leaving `/profile.php` (`leaves_profile_link`), reading `Location` instead
+   of making Facebook render the target page (+90-500ms). Share-body fallback reads
+   only until `</head>`, and resolved share targets check the canonical Activity cache
+   before scraping.
 4. `url_clean::clean_path` strips tracking params (`fs`, `mibextid`, `rdid`, `share_url`, etc).
 5. Rewrites: `groups/<id>/?multi_permalinks=<post>` → group post,
    `<page>/photos/<slug>/<id>` → `photo.php?fbid=<id>`, `/videos/<id>` → `reel/<id>`,
@@ -129,7 +132,8 @@ and cookies (`CookieJar::load_strict`: a malformed file or unreadable directory 
    - `^/*watch` or `<page>/videos/<id>` → `VideoWatchParser`
    - `is_facebook_url()` (groups/permalink/story/posts/photo) → `JsonPostParser`
    - else → error embed code `C`
-7. `process`: rendered embeds are cached 90s; at most `MAX_INFLIGHT_FETCHES` (16)
+7. `process`: rendered embeds are cached 90s and concurrent requests for the same
+   cache key coalesce via `pending_embeds`; at most `MAX_INFLIGHT_FETCHES` (16)
    scrapes run at once, the rest get a fast 503. The scrape races accounts
    (see Multi-cookie below) under an 8.5s budget (`DISCORD_RESPONSE_BUDGET`, Discord
    gives up at ~10s); past it the timeout embed `[T]` is returned.
@@ -162,11 +166,12 @@ Multi-strategy probe, in order:
 
 Adding a new FB schema variant? Add a probe to this function — every parser uses it.
 
-### Video size probe (routes/mod.rs::render_with_size_check)
+### Video size probe and author-handle lookup (routes/mod.rs::resolve_and_render)
 
 `head_content_length` HEADs the video URL (~0.6s) to catch >25 MB files Discord's
-media proxy refuses to inline. Skipped once the request is older than
-`VIDEO_PROBE_SKIP_AFTER` (6s) — past that the crawler budget matters more than
+media proxy refuses to inline, running concurrently with the optional `profile.php`
+author-handle lookup after the account race wins. Skipped once the request is older
+than `VIDEO_PROBE_SKIP_AFTER` (6s) — past that the crawler budget matters more than
 the oversize fallback; skipping behaves like a missing Content-Length header
 (render inline, let Discord try).
 

@@ -71,13 +71,15 @@ impl<'a> EarlyReel<'a> {
         let Some(video_id) = self.video_id else {
             return false;
         };
+        let mut new_block = false;
         let mut reactions = false;
-        let new_block = self.scanner.scan_completed_blocks(prefix, |block| {
+        self.scanner.drain_completed_blocks(prefix, |block| {
             if !contains_bytes(block, video_id.as_bytes()) {
-                return false;
+                return;
             }
-            reactions = contains_bytes(block, b"unified_reactors");
-            reactions
+            let has_reactions = contains_bytes(block, b"unified_reactors");
+            reactions |= has_reactions;
+            if has_reactions
                 || [
                     &b"creation_story"[..],
                     b"videoDeliveryResponseFragment",
@@ -85,6 +87,9 @@ impl<'a> EarlyReel<'a> {
                 ]
                 .iter()
                 .any(|marker| contains_bytes(block, marker))
+            {
+                new_block = true;
+            }
         });
         self.reactions_streamed |= reactions;
         if !new_block || !self.reactions_streamed || self.tries_left == 0 {
@@ -1951,6 +1956,22 @@ mod tests {
             .expect("a complete reel stops before the end of the page");
 
         assert!(stopped_at < html.len());
+        assert_eq!(format!("{:?}", early.post.unwrap()), format!("{full:?}"));
+    }
+
+    #[test]
+    fn early_stop_completes_when_all_blocks_arrive_in_one_chunk() {
+        use crate::parsers::fixtures::{ctx, page};
+        let html = include_str!("fixtures/reel.html");
+        let path = "reel/1052271451146452";
+        let ctx = ctx();
+        let full = super::parse_reel(&ctx, path, &page(html.into(), path).unwrap()).unwrap();
+
+        let mut early = super::EarlyReel::new(path);
+        assert!(
+            early.try_complete(&ctx, html.as_bytes()),
+            "draining all blocks in a single chunk must complete immediately without waiting for another chunk"
+        );
         assert_eq!(format!("{:?}", early.post.unwrap()), format!("{full:?}"));
     }
 }

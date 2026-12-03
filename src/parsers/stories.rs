@@ -13,10 +13,11 @@
 //! ```
 
 use crate::error::{FacebedError, FacebedResult};
-use crate::fetch::get_json_blocks;
+use crate::fetch::{get_json_blocks, FetchedPage};
 use crate::jq;
 use crate::parsers::util::{
-    author_avatar_in_node, author_handle_in_node, author_id_in_node, val_str_at,
+    author_avatar_in_node, author_handle_in_node, author_id_in_node, contains_bytes, val_str_at,
+    JsonBlockScanner,
 };
 use crate::parsers::{banned_post, ParsedPost, Parser, ParserCtx};
 use crate::url_clean::ensure_absolute;
@@ -26,73 +27,131 @@ pub struct StoriesParser;
 
 impl Parser for StoriesParser {
     async fn process(&self, ctx: &ParserCtx, post_path: &str) -> FacebedResult<ParsedPost> {
-        let page = ctx.fetcher.fetch(post_path).await?;
-        let html = page.document();
-        let blocks = get_json_blocks(html, true);
-        let (bucket, node) = find_story_bucket_and_node(&blocks).ok_or_else(|| {
-            // No bucket = expired or login wall. Treat as NoData (24h-old stories vanish).
-            FacebedError::no_data(format!(
-                "story unavailable for {} (expired or restricted)",
-                post_path
-            ))
-        })?;
-
-        let owner = bucket.get("owner");
-        let author_name = owner
-            .and_then(|o| val_str_at(o, "name"))
-            .unwrap_or("")
-            .to_owned();
-        let author_id = owner
-            .and_then(|o| val_str_at(o, "id"))
-            .unwrap_or("")
-            .to_owned();
-
-        let date = node
-            .get("creation_time")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-
-        let permalink = node
-            .pointer("/story_card_info/permalink_info/uri")
-            .and_then(|v| v.as_str())
-            .map(str::to_owned)
-            .unwrap_or_else(|| ensure_absolute(post_path));
-
-        let media = node.pointer("/attachments/0/media").ok_or_else(|| {
-            FacebedError::parse_with("Invalid story (media)", page.html.clone(), page.url.clone())
-        })?;
-
-        let (image_links, video_links, thumbnail) = story_media(media).ok_or_else(|| {
-            FacebedError::parse_with(
-                "Invalid story (no media url)",
-                page.html.clone(),
-                page.url.clone(),
-            )
-        })?;
-
-        if ctx.is_banned(&author_id) {
-            return Ok(banned_post(&permalink));
+        let mut early = EarlyStory::new(post_path);
+        let page = ctx
+            .fetcher
+            .fetch_until(post_path, None, |bytes| early.try_complete(ctx, bytes))
+            .await?;
+        match early.post {
+            Some(post) => Ok(post),
+            None => parse_page(ctx, post_path, &page),
         }
-
-        Ok(ParsedPost {
-            author_name,
-            author_id: owner.and_then(author_id_in_node),
-            author_handle: owner.and_then(author_handle_in_node),
-            author_avatar_url: owner.and_then(author_avatar_in_node),
-            context: None,
-            text: String::new(),
-            allow_discord_markdown: false,
-            image_links,
-            url: permalink,
-            date,
-            likes: "null".into(),
-            top_reaction_ids: Vec::new(),
-            comments: "null".into(),
-            shares: "null".into(),
-            video_links,
-            thumbnail,
-        })
     }
+}
+
+/// Zero-refetch early stop for `/stories/...` pages. The story bucket carries
+/// owner, timestamp, permalink and media in one block; stop as soon as it
+/// completes and parses cleanly.
+struct EarlyStory<'a> {
+    post_path: &'a str,
+    scanner: JsonBlockScanner,
+    tries_left: u8,
+    post: Option<ParsedPost>,
+}
+
+impl<'a> EarlyStory<'a> {
+    const MAX_TRIES: u8 = 4;
+
+    fn new(post_path: &'a str) -> Self {
+        Self {
+            post_path,
+            scanner: JsonBlockScanner::default(),
+            tries_left: Self::MAX_TRIES,
+            post: None,
+        }
+    }
+
+    fn try_complete(&mut self, ctx: &ParserCtx, prefix: &[u8]) -> bool {
+        let mut saw_bucket = false;
+        self.scanner.drain_completed_blocks(prefix, |block| {
+            if contains_bytes(block, b"unified_stories_with_notes") {
+                saw_bucket = true;
+            }
+        });
+        if !saw_bucket || self.tries_left == 0 {
+            return false;
+        }
+        self.tries_left -= 1;
+        let html = String::from_utf8_lossy(prefix).into_owned();
+        let url = ensure_absolute(self.post_path);
+        match FetchedPage::from_html(url, html, self.post_path, true, false)
+            .and_then(|page| parse_page(ctx, self.post_path, &page))
+        {
+            Ok(post) => {
+                self.post = Some(post);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+fn parse_page(ctx: &ParserCtx, post_path: &str, page: &FetchedPage) -> FacebedResult<ParsedPost> {
+    let html = page.document();
+    let blocks = get_json_blocks(html, true);
+    let (bucket, node) = find_story_bucket_and_node(&blocks).ok_or_else(|| {
+        // No bucket = expired or login wall. Treat as NoData (24h-old stories vanish).
+        FacebedError::no_data(format!(
+            "story unavailable for {} (expired or restricted)",
+            post_path
+        ))
+    })?;
+
+    let owner = bucket.get("owner");
+    let author_name = owner
+        .and_then(|o| val_str_at(o, "name"))
+        .unwrap_or("")
+        .to_owned();
+    let author_id = owner
+        .and_then(|o| val_str_at(o, "id"))
+        .unwrap_or("")
+        .to_owned();
+
+    let date = node
+        .get("creation_time")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+
+    let permalink = node
+        .pointer("/story_card_info/permalink_info/uri")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| ensure_absolute(post_path));
+
+    let media = node.pointer("/attachments/0/media").ok_or_else(|| {
+        FacebedError::parse_with("Invalid story (media)", page.html.clone(), page.url.clone())
+    })?;
+
+    let (image_links, video_links, thumbnail) = story_media(media).ok_or_else(|| {
+        FacebedError::parse_with(
+            "Invalid story (no media url)",
+            page.html.clone(),
+            page.url.clone(),
+        )
+    })?;
+
+    if ctx.is_banned(&author_id) {
+        return Ok(banned_post(&permalink));
+    }
+
+    Ok(ParsedPost {
+        author_name,
+        author_id: owner.and_then(author_id_in_node),
+        author_handle: owner.and_then(author_handle_in_node),
+        author_avatar_url: owner.and_then(author_avatar_in_node),
+        context: None,
+        text: String::new(),
+        allow_discord_markdown: false,
+        image_links,
+        url: permalink,
+        date,
+        likes: "null".into(),
+        top_reaction_ids: Vec::new(),
+        comments: "null".into(),
+        shares: "null".into(),
+        video_links,
+        thumbnail,
+    })
 }
 
 fn story_media(media: &Value) -> Option<(Vec<String>, Vec<String>, Option<String>)> {

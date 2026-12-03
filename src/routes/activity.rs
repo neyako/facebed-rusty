@@ -121,9 +121,9 @@ fn start_activity(
         let result = tokio::time::timeout(
             DISCORD_RESPONSE_BUDGET,
             crate::fetch::RESPONSE_DEADLINE.scope(started + DISCORD_RESPONSE_BUDGET, async {
-                match kind {
+                match &kind {
                     None => scrape_share_with_accounts(&state, &path).await,
-                    Some((path, kind)) => scrape_with_accounts(&state, &path, kind).await,
+                    Some((path, kind)) => scrape_with_accounts(&state, path, *kind).await,
                 }
             }),
         )
@@ -133,6 +133,13 @@ fn start_activity(
                 if let Ok(mut cache) = state.embed_cache.lock() {
                     if let Some(canonical_id) = crate::activity::status_id(&post.url) {
                         cache.insert_activity(&canonical_id, post.clone(), Instant::now());
+                    }
+                    if let Some((routed, _)) = kind.as_ref() {
+                        if let Some(routed_id) =
+                            crate::activity::status_id(&url_clean::ensure_absolute(routed))
+                        {
+                            cache.insert_activity(&routed_id, post.clone(), Instant::now());
+                        }
                     }
                     cache.insert_activity(&id, post, Instant::now());
                 }
@@ -199,9 +206,27 @@ async fn scrape_share_with_accounts(
     };
     let id = crate::activity::status_id(&url_clean::ensure_absolute(&resolved))
         .ok_or_else(|| FacebedError::no_data("share did not resolve"))?;
-    let (path, kind) =
+    let (routed_path, kind) =
         activity_path(&id).map_err(|_| FacebedError::no_data("unsupported share target"))?;
-    scrape_with_accounts(state, &path, kind).await
+    let routed_id = crate::activity::status_id(&url_clean::ensure_absolute(&routed_path));
+    if let Ok(mut cache) = state.embed_cache.lock() {
+        let now = Instant::now();
+        if let Some(post) = routed_id
+            .as_deref()
+            .and_then(|rid| cache.get_activity(rid, now))
+            .or_else(|| cache.get_activity(&id, now))
+        {
+            debug!(path = %path, canonical = %routed_path, "share resolved to cached activity post");
+            return Ok(post);
+        }
+    }
+    let post = scrape_with_accounts(state, &routed_path, kind).await?;
+    if let Some(rid) = routed_id {
+        if let Ok(mut cache) = state.embed_cache.lock() {
+            cache.insert_activity(&rid, post.clone(), Instant::now());
+        }
+    }
+    Ok(post)
 }
 
 fn activity_path(id: &str) -> Result<(String, ParserKind), StatusCode> {
@@ -518,6 +543,30 @@ mod tests {
             activity_path(&id),
             Ok((path, ParserKind::Reels)) if path == "reel/1013234327723021?x=1"
         ));
+    }
+
+    #[tokio::test]
+    async fn share_resolution_hits_canonical_activity_cache_across_tokens() {
+        let state = test_state();
+        let post = activity_post();
+        let canonical = "groups/example/posts/123";
+        let canonical_id =
+            crate::activity::status_id(&crate::url_clean::ensure_absolute(canonical)).unwrap();
+        {
+            let mut cache = state.embed_cache.lock().unwrap();
+            cache.insert_share(
+                "share/p/tokenB".into(),
+                format!("{canonical}?rdid=tracking123"),
+                Instant::now(),
+            );
+            cache.insert_activity(&canonical_id, post.clone(), Instant::now());
+        }
+
+        let got = super::scrape_share_with_accounts(&state, "share/p/tokenB")
+            .await
+            .expect("must return cached canonical post without hitting Facebook");
+        assert_eq!(got.url, post.url);
+        assert_eq!(got.text, post.text);
     }
 
     #[test]

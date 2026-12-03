@@ -2,8 +2,8 @@ use crate::error::{FacebedError, FacebedResult};
 use crate::fetch::{get_json_blocks, FetchedPage};
 use crate::jq;
 use crate::parsers::util::{
-    author_avatar_in_node, author_handle_in_node, author_id_in_node, human_format,
-    top_reactions_from_feedback, val_str_at,
+    author_avatar_in_node, author_handle_in_node, author_id_in_node, contains_bytes, human_format,
+    top_reactions_from_feedback, val_str_at, JsonBlockScanner,
 };
 use crate::parsers::{single_photo, ParsedPost, Parser, ParserCtx};
 use serde_json::Value;
@@ -12,18 +12,89 @@ pub struct PhotocomParser;
 
 impl Parser for PhotocomParser {
     async fn process(&self, ctx: &ParserCtx, post_path: &str) -> FacebedResult<ParsedPost> {
-        let page = ctx.fetcher.fetch(post_path).await?;
-        parse_page(post_path, &page)
+        let mut early = EarlyPhotocom::new(post_path);
+        let page = ctx
+            .fetcher
+            .fetch_until(post_path, None, |bytes| early.try_complete(bytes))
+            .await?;
+        match early.post {
+            Some(post) => Ok(post),
+            None => parse_page(post_path, &page),
+        }
+    }
+}
+
+/// Zero-refetch early stop for `?type=3` image-in-comment pages. Never stops
+/// early on the single-photo fallback, because an `attached_comment` block may
+/// arrive later; plain album photos read to EOF and fall back as before.
+struct EarlyPhotocom<'a> {
+    post_path: &'a str,
+    scanner: JsonBlockScanner,
+    has_content: bool,
+    has_reactions: bool,
+    tries_left: u8,
+    post: Option<ParsedPost>,
+}
+
+impl<'a> EarlyPhotocom<'a> {
+    const MAX_TRIES: u8 = 4;
+
+    fn new(post_path: &'a str) -> Self {
+        Self {
+            post_path,
+            scanner: JsonBlockScanner::default(),
+            has_content: false,
+            has_reactions: false,
+            tries_left: Self::MAX_TRIES,
+            post: None,
+        }
+    }
+
+    fn try_complete(&mut self, prefix: &[u8]) -> bool {
+        let mut saw_relevant = false;
+        self.scanner.drain_completed_blocks(prefix, |block| {
+            if !contains_bytes(block, b"attached_comment") {
+                return;
+            }
+            if contains_bytes(block, b"unified_reactors") {
+                self.has_reactions = true;
+            } else {
+                self.has_content = true;
+            }
+            saw_relevant = true;
+        });
+        if !saw_relevant || !self.has_content || !self.has_reactions || self.tries_left == 0 {
+            return false;
+        }
+        self.tries_left -= 1;
+        let html = String::from_utf8_lossy(prefix).into_owned();
+        let url = crate::url_clean::ensure_absolute(self.post_path);
+        match FetchedPage::from_html(url, html, self.post_path, true, false)
+            .and_then(|page| parse_photocom_only(&page))
+        {
+            Ok(Some(post)) => {
+                self.post = Some(post);
+                true
+            }
+            _ => false,
+        }
     }
 }
 
 pub(crate) fn parse_page(post_path: &str, page: &FetchedPage) -> FacebedResult<ParsedPost> {
-    let html = page.document();
-    let blocks = get_json_blocks(html, true);
     // `type=3` also tags plain album photos (`photo.php?fbid=..&set=a.<album>`).
     // Those pages carry no attached comment; embed them as a single photo.
+    match parse_photocom_only(page)? {
+        Some(post) => Ok(post),
+        None => single_photo::parse_page(post_path, page),
+    }
+}
+
+fn parse_photocom_only(page: &FetchedPage) -> FacebedResult<Option<ParsedPost>> {
+    let html = page.document();
+    let blocks = get_json_blocks(html, true);
     let Some(content) = get_content_node(&blocks) else {
-        return single_photo::parse_page(post_path, page);
+        return Ok(None);
     };
     let data = content
         .get("data")
@@ -66,7 +137,7 @@ pub(crate) fn parse_page(post_path: &str, page: &FetchedPage) -> FacebedResult<P
         .map(top_reactions_from_feedback)
         .unwrap_or_default();
 
-    Ok(ParsedPost {
+    Ok(Some(ParsedPost {
         author_name: format!("{} (💬)", owner_name),
         author_id: author_id_in_node(owner),
         author_handle: author_handle_in_node(owner),
@@ -83,7 +154,7 @@ pub(crate) fn parse_page(post_path: &str, page: &FetchedPage) -> FacebedResult<P
         shares: "null".into(),
         video_links: Vec::new(),
         thumbnail: None,
-    })
+    }))
 }
 
 fn get_content_node(blocks: &[Value]) -> Option<Value> {

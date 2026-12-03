@@ -1107,6 +1107,16 @@ impl JsonBlockScanner {
         }
     }
 
+    /// Feed the accumulated byte prefix; `visit` runs on every newly completed
+    /// JSON block currently in `html`. Each block is consumed once, so the next
+    /// call sees only later blocks.
+    pub(crate) fn drain_completed_blocks(&mut self, html: &[u8], mut visit: impl FnMut(&[u8])) {
+        self.scan_completed_blocks(html, |block| {
+            visit(block);
+            false
+        });
+    }
+
     fn close_search_from_near_tail(&mut self, html_len: usize, close_len: usize) {
         if let Some(open) = self.open.as_mut() {
             open.close_search_from = html_len.saturating_sub(close_len - 1).max(open.body_start);
