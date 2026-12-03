@@ -294,9 +294,12 @@ fn album_photo_fixture_renders_through_both_photo_parsers() {
             single.comments.as_str(),
             single.shares.as_str()
         ),
-        ("879", "207", "91")
+        ("858", "205", "89")
     );
-    assert_eq!(single.image_links.len(), 1);
+    assert_eq!(
+        single.image_links,
+        vec!["https://scontent-sea5-1.xx.fbcdn.net/v/t39.30808-6/819776908_1745486350910650_6401605428046557311_n.jpg"]
+    );
     // type=3 routes to the comment-image parser; with no attached comment
     // it must fall back to the same single-photo embed.
     let via_photocom = fixture("album_photo", "photocom", path);
