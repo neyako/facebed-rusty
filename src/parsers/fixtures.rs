@@ -23,7 +23,7 @@ use crate::fetch::FetchedPage;
 use serde_json::Value;
 use std::sync::Arc;
 
-fn ctx() -> ParserCtx {
+pub(super) fn ctx() -> ParserCtx {
     let cookies = Arc::new(arc_swap::ArcSwap::from_pointee(
         crate::cookies::CookieJar::empty(),
     ));
@@ -47,7 +47,7 @@ fn parse(kind: &str, path: &str, page: &FetchedPage) -> FacebedResult<ParsedPost
     }
 }
 
-fn page(html: String, path: &str) -> FacebedResult<FetchedPage> {
+pub(super) fn page(html: String, path: &str) -> FacebedResult<FetchedPage> {
     FetchedPage::from_html(
         crate::url_clean::ensure_absolute(path),
         html,

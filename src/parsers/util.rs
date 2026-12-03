@@ -1035,7 +1035,7 @@ mod tests {
 /// data-content-len data-sjs>` blocks as they stream in during a partial
 /// response read. Tracks consumption state across calls so repeated invocations
 /// on growing byte prefixes only inspect new bytes. The stop predicate is
-/// per-parser; see `json_post::PostBlockScanner` and `reels::ReelBlockScanner`.
+/// per-parser; see `json_post::PostBlockScanner` and `reels::EarlyReel`.
 #[derive(Default)]
 pub(crate) struct JsonBlockScanner {
     /// Byte offset to resume the search for the next `<script` open tag.
@@ -1055,7 +1055,8 @@ struct OpenScript {
 
 impl JsonBlockScanner {
     /// Feed the accumulated byte prefix; `accept` runs on each newly completed
-    /// JSON block and the scan stops as soon as it returns `true`.
+    /// JSON block and the scan stops as soon as it returns `true`. The accepted
+    /// block is consumed, so the next call reports only later blocks.
     pub(crate) fn scan_completed_blocks(
         &mut self,
         html: &[u8],
@@ -1069,14 +1070,13 @@ impl JsonBlockScanner {
                 match find_bytes(&html[open.close_search_from..], CLOSE) {
                     Some(rel) => {
                         let close_start = open.close_search_from + rel;
-                        if open.is_json_block {
-                            let block = &html[open.body_start..close_start];
-                            if accept(block) {
-                                return true;
-                            }
-                        }
+                        let accepted =
+                            open.is_json_block && accept(&html[open.body_start..close_start]);
                         self.search_from = close_start + CLOSE.len();
                         self.open = None;
+                        if accepted {
+                            return true;
+                        }
                     }
                     None => {
                         self.close_search_from_near_tail(html.len(), CLOSE.len());

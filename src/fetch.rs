@@ -92,10 +92,10 @@ impl FetchedPage {
         self.partial
     }
 
-    /// True when the body read was abandoned at [`PARTIAL_STREAM_DEADLINE`]
-    /// without the scanner matching. The page is an incomplete prefix — not
-    /// an early-stop on recognized data — so callers should treat parse
-    /// failures on it as "no data yet", not "parser bug".
+    /// True when the body read was abandoned at the `cut_after` given to
+    /// [`Fetcher::fetch_until`] without the scanner matching. The page is an
+    /// incomplete prefix — not an early-stop on recognized data — so callers
+    /// should treat parse failures on it as "no data yet", not "parser bug".
     pub fn was_cut_by_deadline(&self) -> bool {
         self.deadline_cut
     }
@@ -137,14 +137,14 @@ const PROFILE_MISS_TTL: Duration = Duration::from_secs(90);
 const PROFILE_CACHE_MAX: usize = 512;
 const VIDEO_HEAD_TIMEOUT: Duration = Duration::from_millis(750);
 
-/// Cap on how long [`Fetcher::fetch_until`] will keep streaming a page whose
+/// Cap the post parser passes to [`Fetcher::fetch_until`] for a page whose
 /// scanner has not matched. Gated-group shells carry no post data, so the
 /// scanner never fires and Facebook's throttled body read (observed as slow
 /// as ~40 KB/s) would otherwise run past Discord's response budget and turn
 /// a fast "no access" error into a timeout embed. Prod history (30d, 181
 /// partial fetches): the scanner matched at p99 2.9s / max 3.4s, so 4.5s
 /// never cuts a fetch that would have gone on to succeed.
-const PARTIAL_STREAM_DEADLINE: Duration = Duration::from_millis(4500);
+pub(crate) const PARTIAL_STREAM_DEADLINE: Duration = Duration::from_millis(4500);
 const VIDEO_HEAD_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const VIDEO_HEAD_CACHE_MAX: usize = 256;
 
@@ -158,6 +158,15 @@ impl Fetcher {
             // ~0.25 MB/s; timing out mid-body turns a classifiable page
             // into an opaque decode error.
             .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10 {
+                    attempt.error("too many redirects")
+                } else if leaves_share_link(attempt.previous().last(), attempt.url()) {
+                    attempt.stop()
+                } else {
+                    attempt.follow()
+                }
+            }))
             .build()?;
         Ok(Self {
             client,
@@ -441,10 +450,13 @@ impl Fetcher {
 
     /// Fetch a Facebook path, stopping early once `should_stop` says the
     /// downloaded prefix contains enough data for the caller. If it never
-    /// matches, this behaves like [`fetch`].
+    /// matches, this behaves like [`fetch`], except that with `cut_after` the
+    /// read is abandoned that long into the body (see
+    /// [`FetchedPage::was_cut_by_deadline`]).
     pub async fn fetch_until<F>(
         &self,
         post_path: &str,
+        cut_after: Option<Duration>,
         mut should_stop: F,
     ) -> FacebedResult<FetchedPage>
     where
@@ -467,27 +479,32 @@ impl Fetcher {
         let mut deadline_cut = false;
         let read_started = Instant::now();
         loop {
-            let remaining = PARTIAL_STREAM_DEADLINE
-                .checked_sub(read_started.elapsed())
-                .unwrap_or_default();
-            if remaining.is_zero() {
-                deadline_cut = true;
-                break;
-            }
-            match tokio::time::timeout(remaining, resp.chunk()).await {
-                Err(_elapsed) => {
-                    deadline_cut = true;
-                    break;
+            let next = match cut_after {
+                Some(cut_after) => {
+                    let remaining = cut_after.saturating_sub(read_started.elapsed());
+                    if remaining.is_zero() {
+                        deadline_cut = true;
+                        break;
+                    }
+                    match tokio::time::timeout(remaining, resp.chunk()).await {
+                        Ok(next) => next,
+                        Err(_elapsed) => {
+                            deadline_cut = true;
+                            break;
+                        }
+                    }
                 }
-                Ok(Err(e)) => return Err(e.into()),
-                Ok(Ok(Some(chunk))) => {
+                None => resp.chunk().await,
+            };
+            match next? {
+                Some(chunk) => {
                     body.extend_from_slice(&chunk);
                     if should_stop(&body) {
                         stopped_early = true;
                         break;
                     }
                 }
-                Ok(Ok(None)) => break,
+                None => break,
             }
         }
         let read_ms = read_started.elapsed().as_millis();
@@ -682,7 +699,7 @@ async fn resolve_share_link_body(
     let resp = req.send().await?;
     let response_ms = started.elapsed().as_millis();
     let status = resp.status();
-    let final_url = resp.url().to_string();
+    let final_url = redirect_target(&resp).unwrap_or_else(|| resp.url().to_string());
     let read_started = Instant::now();
     let body = resp.text().await?;
     let read_ms = read_started.elapsed().as_millis();
@@ -754,7 +771,7 @@ async fn resolve_share_link_head(
         }
     };
     let status = resp.status();
-    let final_url = resp.url().to_string();
+    let final_url = redirect_target(&resp).unwrap_or_else(|| resp.url().to_string());
     if final_url == url {
         tracing::debug!(
             path = %path,
@@ -778,6 +795,29 @@ async fn resolve_share_link_head(
         "share head resolve done"
     );
     resolved
+}
+
+/// Redirect policy test: the hop that leaves a `/share/` link for the post it
+/// points at. Resolution only needs that `Location`; following it would make
+/// Facebook render the whole post page (+90-300ms) just to be thrown away.
+fn leaves_share_link(from: Option<&Url>, to: &Url) -> bool {
+    let is_share = |url: &Url| {
+        url.host_str().is_some_and(is_facebook_page_host) && url.path().starts_with("/share/")
+    };
+    from.is_some_and(is_share) && !is_share(to)
+}
+
+/// Where a redirect stopped by [`leaves_share_link`] was headed.
+fn redirect_target(resp: &reqwest::Response) -> Option<String> {
+    if !resp.status().is_redirection() {
+        return None;
+    }
+    let location = resp
+        .headers()
+        .get(reqwest::header::LOCATION)?
+        .to_str()
+        .ok()?;
+    Some(resp.url().join(location).ok()?.to_string())
 }
 
 fn share_account_label(fetcher: &Fetcher, account_index: Option<usize>) -> String {
@@ -1142,7 +1182,8 @@ mod tests {
     use super::{
         cookie_probe_blocked_reason, extract_account_name, facebook_path_from_url,
         head_target_usable, is_group_landing_target, is_login_wall, is_named_handle,
-        is_post_like_share_target, profile_handle_from_url, share_resolution_usable, ResolvedShare,
+        is_post_like_share_target, leaves_share_link, profile_handle_from_url,
+        share_resolution_usable, ResolvedShare,
     };
     use scraper::Html;
 
@@ -1235,6 +1276,28 @@ mod tests {
             None
         )
         .is_none());
+    }
+
+    #[test]
+    fn redirects_stop_only_where_a_share_link_exits() {
+        let url = |s: &str| url::Url::parse(s).unwrap();
+        let share = url("https://www.facebook.com/share/p/1G39pVFcK8/");
+        let post = url("https://www.facebook.com/groups/1/permalink/2/?rdid=x");
+
+        assert!(leaves_share_link(Some(&share), &post));
+        assert!(!leaves_share_link(
+            Some(&share),
+            &url("https://m.facebook.com/share/p/1G39pVFcK8/")
+        ));
+        assert!(!leaves_share_link(
+            Some(&post),
+            &url("https://www.facebook.com/login/")
+        ));
+        assert!(!leaves_share_link(
+            Some(&url("https://evil.example/share/p/x/")),
+            &post
+        ));
+        assert!(!leaves_share_link(None, &post));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use crate::error::{FacebedError, FacebedResult};
-use crate::fetch::{FetchedPage, JsonBlockText};
+use crate::fetch::{FetchedPage, JsonBlockText, PARTIAL_STREAM_DEADLINE};
 use crate::jq;
 use crate::parsers::util::{
     contains_bytes, interaction_counts_with_reaction_ids, JsonBlockScanner, Story,
@@ -29,10 +29,16 @@ impl Parser for JsonPostParser {
             {
                 let page = ctx
                     .fetcher
-                    .fetch_until(post_path, |bytes| match &mode {
-                        PartialFetchMode::PostId => scanner.found_match(bytes, &pid),
-                        PartialFetchMode::PermalinkNode => scanner.found_permalink_target(bytes),
-                    })
+                    .fetch_until(
+                        post_path,
+                        Some(PARTIAL_STREAM_DEADLINE),
+                        |bytes| match &mode {
+                            PartialFetchMode::PostId => scanner.found_match(bytes, &pid),
+                            PartialFetchMode::PermalinkNode => {
+                                scanner.found_permalink_target(bytes)
+                            }
+                        },
+                    )
                     .await?;
                 match parse_page(ctx, post_path, post_id.as_deref(), &page) {
                     Ok(draft) => partial_draft = Some(draft),
