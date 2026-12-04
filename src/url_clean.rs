@@ -1,53 +1,41 @@
-use std::collections::HashSet;
-use std::sync::LazyLock;
 use url::Url;
 
 const FB_BASE: &str = "https://www.facebook.com";
 
 /// Query keys we strip from any URL before fetching. Mobile/sharing junk.
-static DROP_KEYS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
-    [
-        "fs",
-        "mibextid",
-        "rdid",
-        "share_url",
-        "paipv",
-        "_rdr",
-        "eav",
-        "refsrc",
-        "_ft_",
-        "__tn__",
-        "__cft__",
-        "__cft__[0]",
-        "__cft__%5B0%5D",
-        "__xts__",
-        "__xts__[0]",
-        "fref",
-        "hc_ref",
-        "hc_location",
-        "notif_id",
-        "notif_t",
-        "ref",
-        "sfnsn",
-        "wtsid",
-    ]
-    .iter()
-    .copied()
-    .collect()
-});
+fn is_drop_key(key: &str) -> bool {
+    key.starts_with("__cft__")
+        || matches!(
+            key,
+            "fs" | "mibextid"
+                | "rdid"
+                | "share_url"
+                | "paipv"
+                | "_rdr"
+                | "eav"
+                | "refsrc"
+                | "_ft_"
+                | "__tn__"
+                | "__xts__"
+                | "__xts__[0]"
+                | "fref"
+                | "hc_ref"
+                | "hc_location"
+                | "notif_id"
+                | "notif_t"
+                | "ref"
+                | "sfnsn"
+                | "wtsid"
+        )
+}
 
-/// Returns the path-and-query portion of the cleaned URL, with `https://www.facebook.com/` stripped.
-/// Accepts an absolute facebook URL, a path with query, or a bare path.
-pub fn clean_path(input: &str) -> String {
-    let absolute = ensure_absolute(input);
-    let parsed = match Url::parse(&absolute) {
-        Ok(u) => u,
-        Err(_) => return strip_prefix(input).to_owned(),
-    };
-
+/// Keep only query pairs matching `keep`, returning the Facebook-relative path
+/// and query (or `None` if `input` does not parse as a URL).
+pub fn filter_query(input: &str, keep: impl Fn(&str) -> bool) -> Option<String> {
+    let parsed = Url::parse(&ensure_absolute(input)).ok()?;
     let kept: Vec<(String, String)> = parsed
         .query_pairs()
-        .filter(|(k, _)| !DROP_KEYS.contains(k.as_ref()) && !k.starts_with("__cft__"))
+        .filter(|(k, _)| keep(k.as_ref()))
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
 
@@ -65,7 +53,13 @@ pub fn clean_path(input: &str) -> String {
             path.push_str(q);
         }
     }
-    path
+    Some(path)
+}
+
+/// Returns the path-and-query portion of the cleaned URL, with `https://www.facebook.com/` stripped.
+/// Accepts an absolute facebook URL, a path with query, or a bare path.
+pub fn clean_path(input: &str) -> String {
+    filter_query(input, |k| !is_drop_key(k)).unwrap_or_else(|| strip_prefix(input).to_owned())
 }
 
 pub fn ensure_absolute(input: &str) -> String {

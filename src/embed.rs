@@ -37,14 +37,10 @@ fn enc_query(s: &str) -> String {
 }
 
 fn author_label(post: &ParsedPost) -> Cow<'_, str> {
-    post.author_handle
-        .as_deref()
-        .filter(|handle| crate::fetch::is_named_handle(handle))
-        .or(post.author_id.as_deref())
-        .map_or_else(
-            || Cow::Borrowed(post.author_name.as_str()),
-            |handle| Cow::Owned(format!("{} (@{handle})", post.author_name)),
-        )
+    post.display_handle().map_or_else(
+        || Cow::Borrowed(post.author_name.as_str()),
+        |handle| Cow::Owned(format!("{} (@{handle})", post.author_name)),
+    )
 }
 
 /// oEmbed link the embed advertises to Discord. Discord reads
@@ -68,23 +64,6 @@ fn oembed_link_tag(
     )
 }
 
-/// Escape markdown control chars that Discord renders inside `og:description`.
-/// Intentional FB group-post markdown should survive, but punctuation in normal
-/// prose should not accidentally bold/quote/code-format the embed body.
-fn escape_markdown(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '*' | '_' | '~' | '|' | '`' | '>' | '\\' => {
-                out.push('\\');
-                out.push(c);
-            }
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
 /// Markdown specials that get a literal backslash-escape so Discord renders
 /// them as plain text instead of formatting.
 const MD_ESCAPE: &[char] = &['*', '_', '~', '|', '`', '>'];
@@ -92,6 +71,21 @@ const MD_ESCAPE: &[char] = &['*', '_', '~', '|', '`', '>'];
 fn push_escaped(out: &mut String, c: char) {
     out.push('\\');
     out.push(c);
+}
+
+/// Escape markdown control chars that Discord renders inside `og:description`.
+/// Intentional FB group-post markdown should survive, but punctuation in normal
+/// prose should not accidentally bold/quote/code-format the embed body.
+fn escape_markdown(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c == '\\' || MD_ESCAPE.contains(&c) {
+            push_escaped(&mut out, c);
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn format_description_text(s: &str, allow_discord_markdown: bool) -> String {
@@ -235,62 +229,38 @@ pub(crate) fn format_engagement(post: &ParsedPost) -> String {
     )
 }
 
-pub fn format_full_post_embed(
+fn format_post_embed(
     post: &ParsedPost,
     tz_offset: i32,
     activity_origin: Option<&str>,
+    kind: &str,
+    card: &str,
+    media_meta: &str,
+    description: &str,
 ) -> String {
     let activity_origin = activity_origin.filter(|_| crate::activity::eligible(post));
-    let mut images = post.image_links.clone();
-    let extra = if images.len() + post.video_links.len() > 4 {
-        "contains 4+ media"
-    } else {
-        ""
-    };
-    images.truncate(4);
-    let image_meta = images
-        .iter()
-        .map(|u| {
-            format!(
-                r#"<meta property="og:image" content="{}"/>"#,
-                escape_attr(u)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
     let post_date = if activity_origin.is_some() {
         String::new()
     } else {
         format_timestamp(post.date, tz_offset)
     };
-    let reactions = format_reactions(
-        &post.likes,
-        &post.comments,
-        &post.shares,
-        &post.top_reaction_ids,
-    );
-    let site_name = [CREDIT, extra, &post_date]
+    let reactions = format_engagement(post);
+    let media_extra = if post.image_links.len() + post.video_links.len() > 4 {
+        "contains 4+ media"
+    } else {
+        ""
+    };
+    let site_name = [CREDIT, media_extra, &post_date]
         .into_iter()
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
     let url_q = quote(&post.url);
-    let kind = if activity_origin.is_some() {
-        "rich"
-    } else if post.video_links.is_empty() {
-        "link"
-    } else {
-        "video"
-    };
     let author = author_label(post);
     let oembed = oembed_link_tag(&reactions, &author, &post.url, kind, activity_origin);
     let activity = activity_origin.map_or_else(String::new, |origin| {
         crate::activity::alternate_link(post, origin)
     });
-    let mut description = format_post_description(post);
-    if !post.video_links.is_empty() {
-        description.push_str("\n\n🎥 also contains video");
-    }
 
     format!(
         r##"<!DOCTYPE html>
@@ -300,25 +270,65 @@ pub fn format_full_post_embed(
     <meta charset="UTF-8"/>
     <meta property="og:title" content="{title}"/>
     <meta property="og:description" content="{desc}"/>
-        <meta property="og:site_name" content="{site_name}"/>
+    <meta property="og:site_name" content="{site_name}"/>
     <meta property="og:url" content="{url_q}"/>
-    {image_meta}
+    {media_meta}
     <link rel="canonical" href="{url_q}"/>
     {oembed}
     {activity}
     <meta http-equiv="refresh" content="0;url={url_q}"/>
-    <meta name="twitter:card" content="summary_large_image"/>
+    <meta name="twitter:card" content="{card}"/>
     <meta name="theme-color" content="#0866ff"/>
 </head>
 </html>"##,
         credit = CREDIT,
         site_name = site_name,
         title = escape_attr(&author),
-        desc = escape_attr(truncate_chars(&description, 4096)),
+        desc = escape_attr(description),
         url_q = url_q,
-        image_meta = image_meta,
+        media_meta = media_meta,
         oembed = oembed,
         activity = activity,
+        card = card,
+    )
+}
+
+pub fn format_full_post_embed(
+    post: &ParsedPost,
+    tz_offset: i32,
+    activity_origin: Option<&str>,
+) -> String {
+    let image_meta = post
+        .image_links
+        .iter()
+        .take(4)
+        .map(|u| {
+            format!(
+                r#"<meta property="og:image" content="{}"/>"#,
+                escape_attr(u)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let kind = if activity_origin.is_some_and(|_| crate::activity::eligible(post)) {
+        "rich"
+    } else if post.video_links.is_empty() {
+        "link"
+    } else {
+        "video"
+    };
+    let mut description = format_post_description(post);
+    if !post.video_links.is_empty() {
+        description.push_str("\n\n🎥 also contains video");
+    }
+    format_post_embed(
+        post,
+        tz_offset,
+        activity_origin,
+        kind,
+        "summary_large_image",
+        &image_meta,
+        truncate_chars(&description, 4096),
     )
 }
 
@@ -327,7 +337,6 @@ pub fn format_reel_post_embed(
     tz_offset: i32,
     activity_origin: Option<&str>,
 ) -> String {
-    let activity_origin = activity_origin.filter(|_| crate::activity::eligible(post));
     let video_meta = post
         .video_links
         .iter()
@@ -336,8 +345,7 @@ pub fn format_reel_post_embed(
             format!(
                 r#"<meta property="twitter:player:stream" content="{q}"/>
 <meta property="og:video" content="{q}"/>
-<meta property="og:video:secure_url" content="{q}"/>"#,
-                q = q
+<meta property="og:video:secure_url" content="{q}"/>"#
             )
         })
         .collect::<Vec<_>>()
@@ -353,149 +361,57 @@ pub fn format_reel_post_embed(
             )
         })
         .unwrap_or_default();
-    let post_date = if activity_origin.is_some() {
-        String::new()
-    } else {
-        format_timestamp(post.date, tz_offset)
-    };
-    let reactions = format_reactions(
-        &post.likes,
-        &post.comments,
-        &post.shares,
-        &post.top_reaction_ids,
-    );
-    let media_extra = if post.image_links.len() + post.video_links.len() > 4 {
-        "contains 4+ media"
-    } else {
-        ""
-    };
-    let site_name = [CREDIT, media_extra, &post_date]
-        .into_iter()
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let url_q = quote(&post.url);
-    let author = author_label(post);
-    let oembed = oembed_link_tag(&reactions, &author, &post.url, "video", activity_origin);
-    let activity = activity_origin.map_or_else(String::new, |origin| {
-        crate::activity::alternate_link(post, origin)
-    });
-    let description = format_post_description(post);
-
-    format!(
-        r##"<!DOCTYPE html>
-<html lang="">
-<head>
-    <title>{credit}</title>
-    <meta charset="UTF-8"/>
-    <meta property="og:title" content="{title}"/>
-    <meta property="og:description" content="{desc}"/>
-    <meta property="og:site_name" content="{site_name}"/>
-    <meta property="og:url" content="{url_q}"/>
-    <meta property="og:video:type" content="video/mp4"/>
+    let media_meta = format!(
+        r#"<meta property="og:video:type" content="video/mp4"/>
     <meta property="twitter:player:stream:content_type" content="video/mp4"/>
-
     {video_meta}
-    {image_meta}
-
-    <link rel="canonical" href="{url_q}"/>
-    {oembed}
-    {activity}
-    <meta http-equiv="refresh" content="0;url={url_q}"/>
-    <meta name="twitter:card" content="player"/>
-    <meta name="theme-color" content="#0866ff"/>
-</head>
-</html>"##,
-        credit = CREDIT,
-        site_name = site_name,
-        title = escape_attr(&author),
-        desc = escape_attr(truncate_chars(&description, 4096)),
-        url_q = url_q,
-        video_meta = video_meta,
-        image_meta = image_meta,
-        oembed = oembed,
-        activity = activity,
+    {image_meta}"#
+    );
+    let description = format_post_description(post);
+    format_post_embed(
+        post,
+        tz_offset,
+        activity_origin,
+        "video",
+        "player",
+        &media_meta,
+        truncate_chars(&description, 4096),
     )
 }
 
 /// Embed for videos that are too big for Discord's media proxy to inline
 /// (~25 MB). Shows the thumbnail as `og:image`, the post text as description,
-/// and a "video too big to embed" hint in the site name. Click-through goes
+/// and a "video too big to embed" hint in the description. Click-through goes
 /// to the canonical post URL.
 pub fn format_oversized_video_embed(
     post: &ParsedPost,
     tz_offset: i32,
     activity_origin: Option<&str>,
 ) -> String {
-    let activity_origin = activity_origin.filter(|_| crate::activity::eligible(post));
-    let thumb = post.thumbnail.clone().unwrap_or_default();
-    let post_date = if activity_origin.is_some() {
-        String::new()
-    } else {
-        format_timestamp(post.date, tz_offset)
-    };
-    let reactions = format_reactions(
-        &post.likes,
-        &post.comments,
-        &post.shares,
-        &post.top_reaction_ids,
-    );
-    let media_extra = if post.image_links.len() + post.video_links.len() > 4 {
-        "contains 4+ media"
-    } else {
-        ""
-    };
-    let site_name = [CREDIT, media_extra, &post_date]
-        .into_iter()
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let url_q = quote(&post.url);
-    let author = author_label(post);
-    let oembed = oembed_link_tag(&reactions, &author, &post.url, "video", activity_origin);
+    let image_meta = post
+        .thumbnail
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .map(|t| {
+            format!(
+                r#"<meta property="og:image" content="{}"/>"#,
+                escape_attr(t)
+            )
+        })
+        .unwrap_or_default();
     let description = truncate_with_suffix(
         &format_post_description(post),
         "\n\n🎥 video too big to embed — click to watch on Facebook",
         4096,
     );
-    let activity = activity_origin.map_or_else(String::new, |origin| {
-        crate::activity::alternate_link(post, origin)
-    });
-    let image_meta = if thumb.is_empty() {
-        String::new()
-    } else {
-        format!(
-            r#"<meta property="og:image" content="{}"/>"#,
-            escape_attr(&thumb)
-        )
-    };
-    format!(
-        r##"<!DOCTYPE html>
-<html lang="">
-<head>
-    <title>{credit}</title>
-    <meta charset="UTF-8"/>
-    <meta property="og:title" content="{title}"/>
-    <meta property="og:description" content="{desc}"/>
-    <meta property="og:site_name" content="{site_name}"/>
-    <meta property="og:url" content="{url_q}"/>
-    {image_meta}
-    <link rel="canonical" href="{url_q}"/>
-    {oembed}
-    {activity}
-    <meta http-equiv="refresh" content="0;url={url_q}"/>
-    <meta name="twitter:card" content="summary_large_image"/>
-    <meta name="theme-color" content="#0866ff"/>
-</head>
-</html>"##,
-        credit = CREDIT,
-        site_name = site_name,
-        title = escape_attr(&author),
-        desc = escape_attr(&description),
-        url_q = url_q,
-        image_meta = image_meta,
-        oembed = oembed,
-        activity = activity,
+    format_post_embed(
+        post,
+        tz_offset,
+        activity_origin,
+        "video",
+        "summary_large_image",
+        &image_meta,
+        &description,
     )
 }
 

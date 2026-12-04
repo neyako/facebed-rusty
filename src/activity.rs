@@ -6,8 +6,12 @@ use url::Url;
 
 const MAX_STATUS_BYTES: usize = 2_048;
 
+fn is_eligible_url(post_url: &str) -> bool {
+    post_url.len() <= MAX_STATUS_BYTES && url_clean::is_facebook_page_url(post_url)
+}
+
 pub fn status_id(post_url: &str) -> Option<String> {
-    if post_url.len() > MAX_STATUS_BYTES || !url_clean::is_facebook_page_url(post_url) {
+    if !is_eligible_url(post_url) {
         return None;
     }
 
@@ -41,30 +45,23 @@ pub fn decode_status_path(id: &str) -> Option<String> {
 }
 
 pub fn eligible(post: &crate::parsers::ParsedPost) -> bool {
-    status_id(&post.url).is_some()
+    is_eligible_url(&post.url)
 }
 
 fn activity_username(post: &crate::parsers::ParsedPost) -> &str {
-    post.author_handle
-        .as_deref()
-        .filter(|handle| crate::fetch::is_named_handle(handle))
-        .or(post.author_id.as_deref())
-        .unwrap_or("facebed")
+    post.display_handle().unwrap_or("facebed")
 }
 
 pub fn alternate_link(post: &crate::parsers::ParsedPost, public_origin: &str) -> String {
-    if !eligible(post) {
+    let Some(id) = status_id(&post.url) else {
         return String::new();
-    }
+    };
     let Ok(origin) = Url::parse(public_origin) else {
         return String::new();
     };
     if !matches!(origin.scheme(), "http" | "https") || origin.host_str().is_none() {
         return String::new();
     }
-    let Some(id) = status_id(&post.url) else {
-        return String::new();
-    };
     let Ok(mut status_url) = Url::parse(&origin.origin().ascii_serialization()) else {
         return String::new();
     };
@@ -91,12 +88,7 @@ pub fn status_json(id: &str, post: &crate::parsers::ParsedPost, origin: &str) ->
     let header = format!("{origin}/banner.png");
     let username = activity_username(post);
     let account_id = post.author_id.as_deref().unwrap_or(username);
-    let profile_avatar = post
-        .author_handle
-        .as_deref()
-        .filter(|handle| crate::fetch::is_named_handle(handle))
-        .or(post.author_id.as_deref())
-        .and_then(facebook_profile_avatar);
+    let profile_avatar = post.display_handle().and_then(facebook_profile_avatar);
     let avatar = post
         .author_avatar_url
         .as_deref()

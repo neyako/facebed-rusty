@@ -2,22 +2,19 @@
 //! and error responses. Path logic lives in `dispatch`, share/Activity
 //! endpoints in `activity`, account racing in `race`.
 
-use crate::config::Config;
 use crate::crawler;
 use crate::embed::{
     format_error_embed, format_full_post_embed, format_oversized_video_embed, format_redirect_page,
     format_reel_post_embed, format_timeout_embed,
 };
 use crate::error::FacebedError;
-use crate::fetch::{resolve_share_link, Fetcher};
+use crate::fetch::resolve_share_link;
 use crate::notifier::Notifier;
 use crate::parsers::{
-    comment::CommentParser, json_post::JsonPostParser, photocom::PhotocomParser,
-    reels::ReelsParser, single_photo::SinglePhotoParser, stories::StoriesParser,
-    video_watch::VideoWatchParser, ParsedPost, Parser, ParserCtx,
+    comment, json_post, photocom, reels, single_photo, stories, video_watch, ParsedPost, ParserCtx,
 };
 use crate::url_clean;
-use activity::{activity_status, share_activity_response, user_activity_status};
+use activity::{activity_status, user_activity_status};
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -49,17 +46,25 @@ pub struct PendingEmbed {
 }
 
 #[derive(Clone)]
+pub enum PendingShare {
+    Resolved(String),
+    NotFound,
+    Error(String),
+    Timeout,
+}
+
+#[derive(Clone)]
 pub struct AppState {
-    pub config: Arc<arc_swap::ArcSwap<Config>>,
     pub ctx: Arc<ParserCtx>,
     pub notifier: Notifier,
-    pub fetcher: Arc<Fetcher>,
     pub embed_cache: Arc<std::sync::Mutex<crate::embed_cache::EmbedCache>>,
     pub fetch_limit: Arc<tokio::sync::Semaphore>,
     pub pending_activity:
         Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Receiver<StatusCode>>>>,
     pub pending_embeds:
         Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<PendingEmbed>>>>>,
+    pub pending_shares:
+        Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<PendingShare>>>>>,
     pub metrics: Arc<Metrics>,
     pub started_at: Instant,
 }
@@ -188,7 +193,7 @@ async fn oembed(axum::extract::Query(p): axum::extract::Query<OEmbedParams>) -> 
 async fn healthz(State(state): State<AppState>) -> Response {
     use std::sync::atomic::Ordering::Relaxed;
 
-    let jar = state.ctx.cookies.load();
+    let jar = state.ctx.fetcher.cookies().load();
     let cooling = (0..jar.len()).filter(|&i| jar.in_cooldown(i)).count();
     let body = build_healthz_json(
         state.started_at.elapsed().as_secs(),
@@ -310,67 +315,41 @@ async fn catch_all(
     if let Some(wrapped) = url_clean::extract_share_url(&working) {
         working = wrapped;
     }
-    let is_share = is_share_path(&working);
-    if is_share && ua.to_ascii_lowercase().contains("discordbot") {
-        if let Some(origin) = activity_origin.as_deref() {
-            return share_activity_response(&state, &working, origin).await;
-        }
-    }
-    if is_share {
+    if is_share_path(&working) {
         let share_path = url_clean::clean_path(&working);
-        let cached = state
-            .embed_cache
-            .lock()
-            .ok()
-            .and_then(|mut cache| cache.get_share(&share_path, Instant::now()));
-        if let Some(resolved) = cached {
-            working = resolved;
-        } else {
-            // The same cap covers resolution and scraping. Release this permit
-            // before process acquires its own; never hold two for one request.
-            let _permit = match state.fetch_limit.clone().try_acquire_owned() {
-                Ok(permit) => permit,
-                Err(_) => return busy_response(),
+        let mut rx = match start_share_resolve(&state, &share_path, &working) {
+            Ok(ShareJoin::Cached(resolved)) => {
+                working = resolved;
+                None
+            }
+            Ok(ShareJoin::Inflight(rx)) => Some(rx),
+            Err(()) => return busy_response(),
+        };
+        if let Some(rx) = rx.as_mut() {
+            let outcome = if rx.borrow().is_none() {
+                let remaining = DISCORD_RESPONSE_BUDGET.saturating_sub(started.elapsed());
+                if tokio::time::timeout(remaining, rx.changed()).await.is_err() {
+                    PendingShare::Timeout
+                } else {
+                    rx.borrow().clone().unwrap_or(PendingShare::Timeout)
+                }
+            } else {
+                rx.borrow().clone().unwrap_or(PendingShare::Timeout)
             };
-            let remaining = match DISCORD_RESPONSE_BUDGET.checked_sub(started.elapsed()) {
-                Some(remaining) => remaining,
-                None => {
-                    warn!(
-                        path = %working,
-                        elapsed_ms = started.elapsed().as_millis(),
-                        "share resolve skipped after Discord response budget"
-                    );
-                    return no_store_html_response(format_timeout_embed(
-                        &url_clean::ensure_absolute(&working),
-                    ));
-                }
-            };
-            match tokio::time::timeout(remaining, resolve_share_link(&state.fetcher, &working))
-                .await
-            {
-                Err(_) => {
-                    warn!(
-                        path = %working,
-                        budget_ms = DISCORD_RESPONSE_BUDGET.as_millis(),
-                        "share resolve exceeded Discord response budget"
-                    );
-                    return no_store_html_response(format_timeout_embed(
-                        &url_clean::ensure_absolute(&working),
-                    ));
-                }
-                Ok(Ok(resolved)) if !resolved.path.is_empty() => {
-                    working = resolved.path;
-                    if let Ok(mut cache) = state.embed_cache.lock() {
-                        cache.insert_share(share_path, working.clone(), Instant::now());
-                    }
-                }
-                Ok(Ok(_)) => {
+            match outcome {
+                PendingShare::Resolved(resolved) => working = resolved,
+                PendingShare::NotFound => {
                     return html_response(format_error_embed(
                         &url_clean::ensure_absolute(&working),
                         "C",
                     ));
                 }
-                Ok(Err(e)) => return error_response(&state, &working, e),
+                PendingShare::Error(body) => return html_response(body),
+                PendingShare::Timeout => {
+                    return no_store_html_response(format_timeout_embed(
+                        &url_clean::ensure_absolute(&working),
+                    ));
+                }
             }
         }
     }
@@ -462,6 +441,69 @@ impl<V> Drop for PendingGuard<V> {
     }
 }
 
+enum ShareJoin {
+    Cached(String),
+    Inflight(tokio::sync::watch::Receiver<Option<PendingShare>>),
+}
+
+fn start_share_resolve(state: &AppState, share_path: &str, working: &str) -> Result<ShareJoin, ()> {
+    let mut pending = state.pending_shares.lock().map_err(|_| ())?;
+    if let Ok(mut cache) = state.embed_cache.lock() {
+        if let Some(resolved) = cache.get_share(share_path, Instant::now()) {
+            return Ok(ShareJoin::Cached(resolved));
+        }
+    }
+    if let Some(rx) = pending.get(share_path) {
+        return Ok(ShareJoin::Inflight(rx.clone()));
+    }
+    let permit = state
+        .fetch_limit
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ())?;
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    pending.insert(share_path.to_owned(), rx.clone());
+    drop(pending);
+
+    let state = state.clone();
+    let share_path = share_path.to_owned();
+    let working = working.to_owned();
+    tokio::spawn(async move {
+        let _guard = PendingGuard::new(state.pending_shares.clone(), share_path.clone());
+        let result = tokio::time::timeout(
+            DISCORD_RESPONSE_BUDGET,
+            resolve_share_link(&state.ctx.fetcher, &working),
+        )
+        .await;
+        // Release the permit before publishing to the cache or waking callers
+        // so neither a fresh cache-hit caller nor a woken waiter can hit a
+        // transient 503 when acquiring its permit for `start_embed_scrape`.
+        drop(permit);
+        let outcome = match result {
+            Err(_) => {
+                warn!(
+                    path = %working,
+                    budget_ms = DISCORD_RESPONSE_BUDGET.as_millis(),
+                    "share resolve exceeded Discord response budget"
+                );
+                PendingShare::Timeout
+            }
+            Ok(Ok(Some(resolved))) => {
+                if let Ok(mut cache) = state.embed_cache.lock() {
+                    cache.insert_share(share_path, resolved.clone(), Instant::now());
+                }
+                PendingShare::Resolved(resolved)
+            }
+            Ok(Ok(None)) => PendingShare::NotFound,
+            Ok(Err(e)) => PendingShare::Error(error_embed_body(&state, &working, e)),
+        };
+        drop(_guard);
+        let _ = tx.send(Some(outcome));
+    });
+
+    Ok(ShareJoin::Inflight(rx))
+}
+
 enum EmbedJoin {
     Cached(String),
     Inflight(tokio::sync::watch::Receiver<Option<PendingEmbed>>),
@@ -532,13 +574,12 @@ fn start_embed_scrape(state: &AppState, request: PostRequest<'_>) -> Result<Embe
                     lookup_author_id.as_deref(),
                     winner,
                     req,
-                    started,
-                    caller_deadline,
+                    caller_deadline.map_or(deadline, |c| deadline.min(c)),
                 )
                 .await;
                 if let Ok(mut cache) = state.embed_cache.lock() {
                     let now = Instant::now();
-                    if activity_eligible(&post) {
+                    if crate::activity::eligible(&post) {
                         if let Some(id) = crate::activity::status_id(&post.url) {
                             cache.insert_activity(&id, post.clone(), now);
                         }
@@ -583,21 +624,10 @@ fn start_embed_scrape(state: &AppState, request: PostRequest<'_>) -> Result<Embe
 
 async fn process(state: &AppState, request: PostRequest<'_>) -> Response {
     let path = request.path;
-    let cache_key = request.cache_key();
     state
         .metrics
         .requests
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
-    {
-        let now = Instant::now();
-        if let Ok(mut cache) = state.embed_cache.lock() {
-            if let Some(body) = cache.get(&cache_key, now) {
-                debug!(path = %path, cached = true, "embed cache hit");
-                return html_response(body);
-            }
-        }
-    }
 
     let mut rx = match start_embed_scrape(state, request) {
         Ok(EmbedJoin::Cached(body)) => {
@@ -681,25 +711,17 @@ async fn run_parser(
         (post, lookup_id)
     };
     match kind {
-        ParserKind::JsonPost => JsonPostParser.process_draft(&state.ctx, path).await,
-        ParserKind::SinglePhoto => SinglePhotoParser
-            .process(&state.ctx, path)
+        ParserKind::JsonPost => json_post::process_draft(&state.ctx, path).await,
+        ParserKind::SinglePhoto => single_photo::process(&state.ctx, path)
             .await
             .map(with_lookup),
-        ParserKind::Photocom => PhotocomParser
-            .process(&state.ctx, path)
+        ParserKind::Photocom => photocom::process(&state.ctx, path).await.map(with_lookup),
+        ParserKind::Reels => reels::process(&state.ctx, path).await.map(with_lookup),
+        ParserKind::Watch => video_watch::process(&state.ctx, path)
             .await
             .map(with_lookup),
-        ParserKind::Reels => ReelsParser.process(&state.ctx, path).await.map(with_lookup),
-        ParserKind::Watch => VideoWatchParser
-            .process(&state.ctx, path)
-            .await
-            .map(with_lookup),
-        ParserKind::Stories => StoriesParser
-            .process(&state.ctx, path)
-            .await
-            .map(with_lookup),
-        ParserKind::Comment => match CommentParser.process(&state.ctx, path).await {
+        ParserKind::Stories => stories::process(&state.ctx, path).await.map(with_lookup),
+        ParserKind::Comment => match comment::process(&state.ctx, path).await {
             Ok(post) => Ok(with_lookup(post)),
             Err(FacebedError::NoData(reason)) => {
                 // Comment absent from SSR HTML — embed the underlying post
@@ -727,50 +749,18 @@ async fn run_parser(
 /// caption + link embed instead of an `og:video`.
 const DISCORD_VIDEO_BYTE_LIMIT: u64 = 25 * 1024 * 1024;
 
-fn activity_eligible(post: &ParsedPost) -> bool {
-    crate::activity::eligible(post)
-}
-
 fn render(post: &ParsedPost, tz: i32, request: PostRequest<'_>) -> String {
-    let kind = request.kind;
-    let activity_origin = request.activity_origin.filter(|_| activity_eligible(post));
     // Reels/Watch always render as a video card. For mixed-media JsonPosts (video
     // + images), prefer the image-grid embed so Discord can show the photos and
     // text — Discord only renders one og:video per embed anyway, so the video
     // alone hid the rest of the post.
-    let force_reel = matches!(kind, ParserKind::Reels | ParserKind::Watch);
+    let force_reel = matches!(request.kind, ParserKind::Reels | ParserKind::Watch);
     let video_only = !post.video_links.is_empty() && post.image_links.is_empty();
     if force_reel || video_only {
-        format_reel_post_embed(post, tz, activity_origin)
+        format_reel_post_embed(post, tz, request.activity_origin)
     } else {
-        format_full_post_embed(post, tz, activity_origin)
+        format_full_post_embed(post, tz, request.activity_origin)
     }
-}
-
-/// Decide whether the optional video Content-Length probe fits inside both the
-/// worker's and initiating caller's budgets, and return the tighter deadline
-/// for optional post-scrape lookups.
-fn optional_lookup_window(
-    worker_started: Instant,
-    worker_deadline: Option<Instant>,
-    caller_deadline: Option<Instant>,
-    now: Instant,
-) -> (bool, Option<Instant>) {
-    let effective_deadline = match (worker_deadline, caller_deadline) {
-        (Some(w), Some(c)) => Some(w.min(c)),
-        (Some(d), None) | (None, Some(d)) => Some(d),
-        (None, None) => None,
-    };
-    let caller_elapsed = caller_deadline.map_or(Duration::ZERO, |d| {
-        DISCORD_RESPONSE_BUDGET.saturating_sub(d.saturating_duration_since(now))
-    });
-    let elapsed = now
-        .saturating_duration_since(worker_started)
-        .max(caller_elapsed);
-    let remaining = effective_deadline.map(|d| d.saturating_duration_since(now));
-    let allow_video_probe = elapsed < VIDEO_PROBE_SKIP_AFTER
-        && remaining.is_none_or(|time| time > Duration::from_millis(850));
-    (allow_video_probe, effective_deadline)
 }
 
 /// Resolve an optional author vanity handle and probe video Content-Length
@@ -781,25 +771,19 @@ async fn resolve_and_render(
     lookup_author_id: Option<&str>,
     winner: Option<usize>,
     request: PostRequest<'_>,
-    worker_started: Instant,
-    caller_deadline: Option<Instant>,
+    lookup_deadline: Instant,
 ) -> String {
-    let tz = state.config.load().timezone;
+    let tz = state.ctx.config.load().timezone;
     let needs_video_probe = post.video_links.first().filter(|_| {
         matches!(request.kind, ParserKind::Reels | ParserKind::Watch) || post.image_links.is_empty()
     });
-    let worker_deadline = crate::fetch::RESPONSE_DEADLINE.try_with(|d| *d).ok();
-    let (allow_video_probe, lookup_deadline) = optional_lookup_window(
-        worker_started,
-        worker_deadline,
-        caller_deadline,
-        Instant::now(),
-    );
+    let remaining = lookup_deadline.saturating_duration_since(Instant::now());
+    let allow_video_probe = remaining > DISCORD_RESPONSE_BUDGET - VIDEO_PROBE_SKIP_AFTER;
     let probe_url = needs_video_probe.filter(|_| {
         if !allow_video_probe {
             debug!(
                 url = %post.url,
-                elapsed_ms = worker_started.elapsed().as_millis(),
+                remaining_ms = remaining.as_millis(),
                 "skipping video size probe; rendering inline video embed"
             );
         }
@@ -811,17 +795,16 @@ async fn resolve_and_render(
             Some(author_id) => {
                 let fut = crate::fetch::ACCOUNT_OVERRIDE
                     .scope(winner, state.ctx.fetcher.resolve_profile_handle(author_id));
-                match lookup_deadline {
-                    Some(deadline) => crate::fetch::RESPONSE_DEADLINE.scope(deadline, fut).await,
-                    None => fut.await,
-                }
+                crate::fetch::RESPONSE_DEADLINE
+                    .scope(lookup_deadline, fut)
+                    .await
             }
             None => None,
         }
     };
     let size_fut = async {
         match probe_url {
-            Some(video_url) => state.fetcher.head_content_length(video_url).await,
+            Some(video_url) => state.ctx.fetcher.head_content_length(video_url).await,
             None => None,
         }
     };
@@ -853,8 +836,7 @@ async fn resolve_and_render(
         limit = DISCORD_VIDEO_BYTE_LIMIT,
         "video oversized for Discord media proxy — falling back to thumbnail embed"
     );
-    let activity_origin = request.activity_origin.filter(|_| activity_eligible(post));
-    format_oversized_video_embed(post, tz, activity_origin)
+    format_oversized_video_embed(post, tz, request.activity_origin)
 }
 
 fn error_embed_body(state: &AppState, path: &str, e: FacebedError) -> String {
@@ -898,10 +880,6 @@ fn error_embed_body(state: &AppState, path: &str, e: FacebedError) -> String {
     format_error_embed(&url, code)
 }
 
-fn error_response(state: &AppState, path: &str, e: FacebedError) -> Response {
-    html_response(error_embed_body(state, path, e))
-}
-
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::{AppState, Metrics};
@@ -915,24 +893,20 @@ pub(crate) mod test_support {
         let cookies = Arc::new(arc_swap::ArcSwap::from_pointee(
             crate::cookies::CookieJar::empty(),
         ));
-        let fetcher = Arc::new(crate::fetch::Fetcher::new(cookies.clone()).expect("test fetcher"));
-        let ctx = Arc::new(crate::parsers::ParserCtx {
-            fetcher: fetcher.clone(),
-            cookies,
-            config: config.clone(),
-        });
+        let fetcher = Arc::new(crate::fetch::Fetcher::new(cookies).expect("test fetcher"));
+        let notifier = crate::notifier::Notifier::new(String::new(), fetcher.client().clone());
+        let ctx = Arc::new(crate::parsers::ParserCtx { fetcher, config });
 
         AppState {
-            config,
             ctx,
-            notifier: crate::notifier::Notifier::new(String::new(), fetcher.client().clone()),
-            fetcher,
+            notifier,
             embed_cache: Arc::new(std::sync::Mutex::new(
                 crate::embed_cache::EmbedCache::default(),
             )),
             fetch_limit: Arc::new(tokio::sync::Semaphore::new(0)),
             pending_activity: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_embeds: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            pending_shares: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             metrics: Arc::new(Metrics::default()),
             started_at: Instant::now(),
         }
@@ -1145,16 +1119,16 @@ mod tests {
     fn activity_eligibility_accepts_facebook_posts_with_any_media_type() {
         let post = activity_post();
 
-        assert!(activity_eligible(&post));
+        assert!(crate::activity::eligible(&post));
 
         let mut mixed = post;
         mixed
             .video_links
             .push("https://video.example/post.mp4".into());
-        assert!(activity_eligible(&mixed));
+        assert!(crate::activity::eligible(&mixed));
 
         mixed.url = "https://example.com/not-facebook".into();
-        assert!(!activity_eligible(&mixed));
+        assert!(!crate::activity::eligible(&mixed));
     }
 
     #[tokio::test]
@@ -1241,21 +1215,57 @@ mod tests {
         assert!(!map.lock().unwrap().contains_key("k"));
     }
 
-    #[test]
-    fn optional_lookup_window_respects_initiating_caller_remaining_budget() {
-        let now = Instant::now();
-        let worker_deadline = Some(now + Duration::from_millis(5500));
-        // Caller spent 4.9s on share resolution + 3.0s scraping -> 600ms left.
-        let caller_deadline = Some(now + Duration::from_millis(600));
-        let (allow_probe, effective_deadline) =
-            optional_lookup_window(now, worker_deadline, caller_deadline, now);
-        assert!(!allow_probe);
-        assert_eq!(effective_deadline, caller_deadline);
+    #[tokio::test]
+    async fn concurrent_cold_share_requests_coalesce_to_one_resolution() {
+        let state = test_state();
+        state.fetch_limit.add_permits(1);
+        let first = match start_share_resolve(&state, "share/p/tokenA", "share/p/tokenA/?rdid=1") {
+            Ok(ShareJoin::Inflight(rx)) => rx,
+            _ => panic!("first cold share request must start an in-flight resolution"),
+        };
+        assert_eq!(state.fetch_limit.available_permits(), 0);
+        let second = match start_share_resolve(&state, "share/p/tokenA", "share/p/tokenA/?rdid=2") {
+            Ok(ShareJoin::Inflight(rx)) => rx,
+            _ => panic!("concurrent request for same share token must join in-flight resolution"),
+        };
+        assert!(first.same_channel(&second));
+        assert_eq!(state.pending_shares.lock().unwrap().len(), 1);
+        assert!(start_share_resolve(&state, "share/p/tokenB", "share/p/tokenB").is_err());
+    }
 
-        // Fresh caller with plenty of time allows the probe.
-        let fresh_caller = Some(now + Duration::from_millis(5000));
-        let (allow_probe, _) = optional_lookup_window(now, worker_deadline, fresh_caller, now);
-        assert!(allow_probe);
+    #[tokio::test]
+    async fn discordbot_share_links_reuse_resolved_canonical_embed_cache() {
+        let state = test_state();
+        let canonical = "groups/example/posts/123";
+        let now = Instant::now();
+        {
+            let mut cache = state.embed_cache.lock().unwrap();
+            cache.insert_share(
+                "share/p/tokenB".into(),
+                format!("{canonical}?rdid=tracking123"),
+                now,
+            );
+            cache.insert(
+                &format!("https://facebed.example\n{canonical}"),
+                "canonical embed HTML".into(),
+                now,
+            );
+        }
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/share/p/tokenB")
+                    .header(header::HOST, "facebed.example")
+                    .header("x-forwarded-proto", "https")
+                    .header(header::USER_AGENT, "Discordbot/2.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&body[..], b"canonical embed HTML");
     }
 
     #[test]

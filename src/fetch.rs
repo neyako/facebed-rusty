@@ -42,11 +42,6 @@ pub struct FetchedPage {
 }
 
 #[derive(Debug, Clone)]
-pub struct ResolvedShare {
-    pub path: String,
-}
-
-#[derive(Debug, Clone)]
 pub struct CookieAccountCheck {
     pub index: usize,
     pub label: String,
@@ -190,6 +185,10 @@ impl Fetcher {
 
     pub fn client(&self) -> &Client {
         &self.client
+    }
+
+    pub fn cookies(&self) -> &Arc<arc_swap::ArcSwap<CookieJar>> {
+        &self.cookies
     }
 
     pub async fn check_cookie_accounts(&self) -> Vec<CookieAccountCheck> {
@@ -446,9 +445,11 @@ impl Fetcher {
             .flatten()
     }
 
-    /// Fetch a Facebook path. Optionally attach cookies. Raises LoginWall on login walls.
-    pub async fn fetch(&self, post_path: &str) -> FacebedResult<FetchedPage> {
-        let started = Instant::now();
+    async fn send_facebook_get(
+        &self,
+        post_path: &str,
+        started: Instant,
+    ) -> FacebedResult<(String, reqwest::Response, String, u128)> {
         let url = facebook_fetch_url(post_path)?;
         let (req, account_label) = self.request_for(&url);
         let resp = req.send().await?;
@@ -460,6 +461,16 @@ impl Fetcher {
             tracing::warn!(path = %post_path, account = %account_label, status = %status, final_url = %final_url, response_ms, "fetch blocked");
             return Err(err);
         }
+        Ok((url, resp, account_label, response_ms))
+    }
+
+    /// Fetch a Facebook path. Optionally attach cookies. Raises LoginWall on login walls.
+    pub async fn fetch(&self, post_path: &str) -> FacebedResult<FetchedPage> {
+        let started = Instant::now();
+        let (url, resp, account_label, response_ms) =
+            self.send_facebook_get(post_path, started).await?;
+        let status = resp.status();
+        let final_url = resp.url().to_string();
         let read_started = Instant::now();
         let html = resp.text().await?;
         let read_ms = read_started.elapsed().as_millis();
@@ -529,17 +540,10 @@ impl Fetcher {
         F: FnMut(&[u8]) -> Option<T>,
     {
         let started = Instant::now();
-        let url = facebook_fetch_url(post_path)?;
-        let (req, account_label) = self.request_for(&url);
-        let mut resp = req.send().await?;
-        let response_ms = started.elapsed().as_millis();
+        let (url, mut resp, account_label, response_ms) =
+            self.send_facebook_get(post_path, started).await?;
         let status = resp.status();
         let final_url = resp.url().to_string();
-        let retry_after = retry_after_secs(&resp);
-        if let Some(err) = classify_block(status, &final_url, retry_after) {
-            tracing::warn!(path = %post_path, account = %account_label, status = %status, final_url = %final_url, response_ms, "fetch blocked");
-            return Err(err);
-        }
         let mut body = Vec::new();
         let mut early: Option<T> = None;
         let mut deadline_cut = false;
@@ -641,38 +645,50 @@ fn facebook_fetch_url(post_path: &str) -> FacebedResult<String> {
 /// Resolve a `/share/v/...` or `/share/[pr]/...` link to its canonical
 /// content path.
 ///
-/// Cookie accounts are tried first in configured priority order. Public
-/// fallback only exists for no-cookie dev deployments; prod uses the same
-/// cookie path for share resolution and content fetches.
-pub async fn resolve_share_link(fetcher: &Fetcher, path: &str) -> FacebedResult<ResolvedShare> {
+/// Cookie accounts are tried in configured priority order; when no cookies are
+/// loaded, runs once anonymously.
+pub async fn resolve_share_link(fetcher: &Fetcher, path: &str) -> FacebedResult<Option<String>> {
     let is_share_v = is_share_v_path(path);
-    if !fetcher.cookies.load().is_empty() {
-        if let Some(resolved) = resolve_share_link_with_accounts(fetcher, path, is_share_v).await {
-            return Ok(resolved);
+    let order = fetcher.cookies.load().priority_order();
+    if order.is_empty() {
+        if let Some(resolved) = resolve_share_link_head(fetcher, path, None)
+            .await
+            .filter(|p| head_target_usable(p, is_share_v))
+        {
+            return Ok(Some(resolved));
         }
-        return Ok(ResolvedShare {
-            path: String::new(),
-        });
+        return resolve_share_link_body(fetcher, path, None, is_share_v).await;
     }
 
-    resolve_share_link_public(fetcher, path, is_share_v).await
-}
+    for account_index in order {
+        let label = share_account_label(fetcher, Some(account_index));
 
-async fn resolve_share_link_public(
-    fetcher: &Fetcher,
-    path: &str,
-    is_share_v: bool,
-) -> FacebedResult<ResolvedShare> {
-    let head_path = resolve_share_link_head(fetcher, path, None).await;
-    if let Some(path) = head_path.as_deref() {
-        if head_target_usable(path, is_share_v) {
-            return Ok(ResolvedShare {
-                path: path.to_owned(),
-            });
+        if let Some(resolved) = resolve_share_link_head(fetcher, path, Some(account_index))
+            .await
+            .filter(|p| head_target_usable(p, is_share_v))
+        {
+            tracing::debug!(account = %label, resolved = %resolved, "resolved share link with account head");
+            return Ok(Some(resolved));
+        }
+
+        match resolve_share_link_body(fetcher, path, Some(account_index), is_share_v).await {
+            Ok(Some(resolved)) if share_resolution_usable(&resolved) => {
+                tracing::debug!(account = %label, resolved = %resolved, "resolved share link with account body");
+                return Ok(Some(resolved));
+            }
+            Ok(resolved) => {
+                tracing::warn!(
+                    account = %label,
+                    resolved = %resolved.as_deref().unwrap_or(""),
+                    "account share resolve did not produce post target"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(account = %label, error = %e, "account share resolve failed");
+            }
         }
     }
-
-    resolve_share_link_body(fetcher, path, None, is_share_v).await
+    Ok(None)
 }
 
 fn is_share_v_path(path: &str) -> bool {
@@ -696,8 +712,8 @@ fn head_target_usable(path: &str, is_share_v: bool) -> bool {
     !is_group_landing_target(path) && (!is_share_v || is_post_like_share_target(path))
 }
 
-fn share_resolution_usable(resolved: &ResolvedShare) -> bool {
-    !resolved.path.is_empty() && !is_group_landing_target(&resolved.path)
+fn share_resolution_usable(resolved: &str) -> bool {
+    !resolved.is_empty() && !is_group_landing_target(resolved)
 }
 
 fn is_group_landing_target(path: &str) -> bool {
@@ -717,52 +733,12 @@ fn is_group_landing_target(path: &str) -> bool {
     path.starts_with("groups/") && (path.ends_with("/about") || path.split('/').count() <= 2)
 }
 
-async fn resolve_share_link_with_accounts(
-    fetcher: &Fetcher,
-    path: &str,
-    is_share_v: bool,
-) -> Option<ResolvedShare> {
-    for account_index in fetcher.cookies.load().priority_order() {
-        let label = fetcher
-            .cookies
-            .load()
-            .label_at(account_index)
-            .unwrap_or("?")
-            .to_owned();
-
-        if let Some(path) = resolve_share_link_head(fetcher, path, Some(account_index)).await {
-            if head_target_usable(&path, is_share_v) {
-                tracing::debug!(account = %label, resolved = %path, "resolved share link with account head");
-                return Some(ResolvedShare { path });
-            }
-        }
-
-        match resolve_share_link_body(fetcher, path, Some(account_index), is_share_v).await {
-            Ok(resolved) if share_resolution_usable(&resolved) => {
-                tracing::debug!(account = %label, resolved = %resolved.path, "resolved share link with account body");
-                return Some(resolved);
-            }
-            Ok(resolved) => {
-                tracing::warn!(
-                    account = %label,
-                    resolved = %resolved.path,
-                    "account share resolve did not produce post target"
-                );
-            }
-            Err(e) => {
-                tracing::warn!(account = %label, error = %e, "account share resolve failed");
-            }
-        }
-    }
-    None
-}
-
 async fn resolve_share_link_body(
     fetcher: &Fetcher,
     path: &str,
     account_index: Option<usize>,
     is_share_v: bool,
-) -> FacebedResult<ResolvedShare> {
+) -> FacebedResult<Option<String>> {
     let started = Instant::now();
     let url = ensure_absolute(path);
     let build_get = |target: &str| {
@@ -823,33 +799,26 @@ async fn resolve_share_link_body(
                 || final_url.starts_with("https://www.facebook.com/share")
                 || final_url.starts_with("http://www.facebook.com/share");
             if still_on_share {
-                return Ok(ResolvedShare {
-                    path: String::new(),
-                });
+                return Ok(None);
             }
             final_url.clone()
         }
     };
 
-    let stripped = facebook_path_from_url(&resolved).unwrap_or_else(|| {
-        resolved
-            .trim_start_matches("https://www.facebook.com/")
-            .trim_start_matches("http://www.facebook.com/")
-            .to_owned()
-    });
+    let stripped = facebook_share_target(resp.url(), &resolved);
     tracing::debug!(
         path = %path,
         account = %share_account_label(fetcher, account_index),
         status = %status,
         final_url = %final_url,
-        resolved = %stripped,
+        resolved = %stripped.as_deref().unwrap_or(""),
         len = body.len(),
         response_ms,
         read_ms,
         total_ms = started.elapsed().as_millis(),
         "share body resolve done"
     );
-    Ok(ResolvedShare { path: stripped })
+    Ok(stripped)
 }
 
 async fn resolve_share_link_head(
@@ -1017,6 +986,11 @@ fn attach_share_identity(
         .header("user-agent", ua)
 }
 
+fn facebook_share_target(base: &Url, resolved: &str) -> Option<String> {
+    let joined = base.join(resolved).ok()?;
+    facebook_path_from_url(joined.as_str())
+}
+
 fn facebook_path_from_url(raw: &str) -> Option<String> {
     let parsed = Url::parse(raw).ok()?;
     let host = parsed.host_str()?;
@@ -1101,8 +1075,10 @@ fn extract_canonical_url(body: &str) -> Option<String> {
 }
 
 fn extract_account_name(doc: &Html, body: &str) -> Option<String> {
-    meta_content(doc, r#"meta[property="og:title"]"#)
-        .and_then(|s| normalize_account_name(&s))
+    doc.select(&OG_TITLE_SEL)
+        .next()
+        .and_then(|el| el.value().attr("content"))
+        .and_then(normalize_account_name)
         .or_else(|| page_title(doc).and_then(|s| normalize_account_name(&s)))
         .or_else(|| current_user_name_from_json_blocks(doc))
         .or_else(|| current_user_name_from_body(body))
@@ -1217,26 +1193,20 @@ fn name_in_body_window(body: &str, start: usize) -> Option<String> {
     normalize_account_name(&decoded)
 }
 
-fn meta_content(doc: &Html, selector: &str) -> Option<String> {
-    let sel = Selector::parse(selector).ok()?;
-    doc.select(&sel)
-        .next()
-        .and_then(|el| el.value().attr("content"))
-        .map(str::to_owned)
-}
-
 static LOGIN_HREF_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/login\b").unwrap());
 static LOGIN_META_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)URL\s*=\s*/login[/?]").unwrap());
-static CANONICAL_LINK_SEL: LazyLock<Selector> =
+pub(crate) static CANONICAL_LINK_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse(r#"link[rel="canonical"]"#).unwrap());
 static REFRESH_META_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse(r#"meta[http-equiv="refresh"]"#).unwrap());
 static JSON_SCRIPT_SEL: LazyLock<Selector> = LazyLock::new(|| {
     Selector::parse(r#"script[type="application/json"][data-content-len][data-sjs]"#).unwrap()
 });
-static OG_URL_SEL: LazyLock<Selector> =
+pub(crate) static OG_URL_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse(r#"meta[property="og:url"]"#).unwrap());
+static OG_TITLE_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse(r#"meta[property="og:title"]"#).unwrap());
 static TITLE_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("title").unwrap());
 
 /// Classify a Facebook response that indicates the request was blocked rather
@@ -1350,10 +1320,10 @@ pub fn get_json_blocks(html: &Html, sort: bool) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::{
-        cookie_probe_blocked_reason, extract_account_name, facebook_path_from_url, find_head_end,
-        head_target_usable, is_group_landing_target, is_login_wall, is_named_handle,
-        is_post_like_share_target, leaves_profile_link, leaves_share_link, profile_handle_from_url,
-        share_resolution_usable, ResolvedShare,
+        cookie_probe_blocked_reason, extract_account_name, facebook_path_from_url,
+        facebook_share_target, find_head_end, head_target_usable, is_group_landing_target,
+        is_login_wall, is_named_handle, is_post_like_share_target, leaves_profile_link,
+        leaves_share_link, profile_handle_from_url, share_resolution_usable,
     };
     use scraper::Html;
 
@@ -1529,6 +1499,34 @@ mod tests {
     }
 
     #[test]
+    fn facebook_share_target_rejects_external_urls_and_resolves_relative_canonicals() {
+        let base = url::Url::parse("https://www.facebook.com/share/p/abc/").unwrap();
+        assert_eq!(
+            facebook_share_target(&base, "https://www.facebook.com/groups/1/posts/2"),
+            Some("groups/1/posts/2".into())
+        );
+        assert_eq!(
+            facebook_share_target(&base, "/groups/1/posts/2"),
+            Some("groups/1/posts/2".into())
+        );
+        assert_eq!(
+            facebook_share_target(&base, "https://evil.example/groups/1/posts/2"),
+            None
+        );
+        assert_eq!(
+            facebook_share_target(&base, "//evil.example/groups/1/posts/2"),
+            None
+        );
+        assert_eq!(
+            facebook_share_target(
+                &base,
+                "https://l.facebook.com/l.php?u=https%3A%2F%2Fevil.example"
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn share_v_head_accepts_group_permalink() {
         assert!(is_post_like_share_target(
             "groups/sportsbook6vn/permalink/1351950440127367/?rdid=x"
@@ -1553,20 +1551,14 @@ mod tests {
     #[test]
     fn share_resolve_rejects_group_landing() {
         assert!(!head_target_usable("groups/sportsbook6vn/about/", false));
-        let resolved = ResolvedShare {
-            path: "groups/sportsbook6vn/about/".into(),
-        };
-        assert!(!share_resolution_usable(&resolved));
+        assert!(!share_resolution_usable("groups/sportsbook6vn/about/"));
     }
 
     #[test]
     fn share_v_head_accepts_reel() {
         assert!(head_target_usable("reel/123", true));
         assert!(head_target_usable("reel/123/?rdid=x&share_url=y", true));
-        let resolved = ResolvedShare {
-            path: "reel/123".into(),
-        };
-        assert!(share_resolution_usable(&resolved));
+        assert!(share_resolution_usable("reel/123"));
     }
 
     #[test]

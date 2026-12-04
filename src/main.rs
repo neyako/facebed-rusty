@@ -174,23 +174,18 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    let ctx = Arc::new(ParserCtx {
-        fetcher: fetcher.clone(),
-        cookies: cookies.clone(),
-        config: config.clone(),
-    });
+    let ctx = Arc::new(ParserCtx { fetcher, config });
 
     let state = AppState {
-        config: config.clone(),
         ctx,
         notifier,
-        fetcher,
         embed_cache: Arc::new(std::sync::Mutex::new(
             crate::embed_cache::EmbedCache::default(),
         )),
         fetch_limit: Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_FETCHES)),
         pending_activity: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         pending_embeds: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        pending_shares: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         metrics: Arc::new(crate::routes::Metrics::default()),
         started_at: std::time::Instant::now(),
     };

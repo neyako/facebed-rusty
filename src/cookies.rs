@@ -7,28 +7,31 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 
 /// One cookie entry as exported by Cookie-Editor.
-#[derive(Debug, Clone, Deserialize)]
-pub struct CookieEntry {
-    pub name: String,
-    pub value: String,
-    #[serde(default, rename = "expirationDate")]
-    pub expiration_date: Option<f64>,
+#[derive(Debug, Deserialize)]
+struct CookieEntry {
+    name: String,
+    value: String,
 }
 
 /// A named set of cookies = one Facebook account.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct CookieAccount {
     pub label: String,
-    pub entries: Vec<CookieEntry>,
     cookie_header: String,
+    cookie_count: usize,
     /// Optional UA override for this account. Lets each account look like a
     /// different browser/device to FB, which makes a multi-account setup
     /// look less like a single scraper hammering with rotated cookies.
     pub user_agent: Option<String>,
+    /// Unix seconds when cooldown ends; zero means "not in cooldown".
+    cooldown_until: AtomicU64,
+    /// Consecutive account-level failures since last success.
+    consecutive_failures: AtomicU64,
 }
 
 impl CookieAccount {
     fn new(label: String, entries: Vec<CookieEntry>, user_agent: Option<String>) -> Self {
+        let cookie_count = entries.len();
         let cookie_header = entries
             .iter()
             .map(|c| format!("{}={}", c.name, c.value))
@@ -36,25 +39,24 @@ impl CookieAccount {
             .join("; ");
         Self {
             label,
-            entries,
             cookie_header,
+            cookie_count,
             user_agent,
+            cooldown_until: AtomicU64::new(0),
+            consecutive_failures: AtomicU64::new(0),
         }
     }
 
     pub fn header_value(&self) -> &str {
         &self.cookie_header
     }
+}
 
-    pub fn any_expired(&self) -> bool {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as f64)
-            .unwrap_or(0.0);
-        self.entries
-            .iter()
-            .any(|c| c.expiration_date.map(|e| e <= now).unwrap_or(false))
-    }
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Seconds an account stays in cooldown after a failure. While in cooldown
@@ -89,13 +91,6 @@ pub const NOTIFY_FAILURE_THRESHOLD: u64 = 3;
 #[derive(Debug)]
 pub struct CookieJar {
     accounts: Vec<CookieAccount>,
-    /// Per-account unix seconds when cooldown ends. Parallel to `accounts`.
-    /// Zero means "not in cooldown".
-    cooldown_until: Vec<AtomicU64>,
-    /// Per-account count of consecutive failures since last success. Used
-    /// to fire an admin notification when an account looks persistently
-    /// broken (vs. a one-off transient blip).
-    consecutive_failures: Vec<AtomicU64>,
     /// Scope key (e.g. `groups/123`, `user/alice`) -> last-successful account
     /// index. Lets repeat requests for the same group/profile try the known
     /// working account first, while cold requests keep the configured account
@@ -108,8 +103,6 @@ impl CookieJar {
     pub fn empty() -> Self {
         Self {
             accounts: Vec::new(),
-            cooldown_until: Vec::new(),
-            consecutive_failures: Vec::new(),
             affinity: Mutex::new(HashMap::new()),
         }
     }
@@ -181,27 +174,16 @@ impl CookieJar {
         for acc in &accounts {
             info!(
                 "loaded {} cookies for account '{}'",
-                acc.entries.len(),
-                acc.label
+                acc.cookie_count, acc.label
             );
-            if acc.any_expired() {
-                info!(
-                    "account '{}' has stale cookie expiration timestamps; live account check decides usability",
-                    acc.label
-                );
-            }
         }
 
         if accounts.is_empty() {
             warn!("no cookies loaded, non incognito-viewable posts will NOT work");
         }
 
-        let cooldown_until = (0..accounts.len()).map(|_| AtomicU64::new(0)).collect();
-        let consecutive_failures = (0..accounts.len()).map(|_| AtomicU64::new(0)).collect();
         Ok(Self {
             accounts,
-            cooldown_until,
-            consecutive_failures,
             affinity: Mutex::new(HashMap::new()),
         })
     }
@@ -323,18 +305,16 @@ impl CookieJar {
 
     /// Pick a specific account by index (modulo account count). Returns None for empty jar.
     pub fn account_at(&self, i: usize) -> Option<&CookieAccount> {
-        if self.accounts.is_empty() {
-            return None;
-        }
-        Some(&self.accounts[i % self.accounts.len()])
+        (!self.accounts.is_empty()).then(|| &self.accounts[i % self.accounts.len()])
     }
 
-    fn set_cooldown(&self, idx: usize, secs: u64) {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        self.cooldown_until[idx].store(now.saturating_add(secs), Ordering::Relaxed);
+    fn record_failure(&self, i: usize, cooldown_secs: u64) -> u64 {
+        let Some(acc) = self.account_at(i) else {
+            return 0;
+        };
+        acc.cooldown_until
+            .store(unix_now().saturating_add(cooldown_secs), Ordering::Relaxed);
+        acc.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// Mark the account at `i` (mod len) as having just failed. Future
@@ -344,81 +324,57 @@ impl CookieJar {
     /// success. Callers can use this to fire admin notifications at a
     /// chosen threshold (see [`NOTIFY_FAILURE_THRESHOLD`]).
     pub fn mark_failed(&self, i: usize) -> u64 {
-        if self.accounts.is_empty() {
-            return 0;
-        }
-        let idx = i % self.accounts.len();
-        self.set_cooldown(idx, ACCOUNT_COOLDOWN_SECS);
-        self.consecutive_failures[idx].fetch_add(1, Ordering::Relaxed) + 1
+        self.record_failure(i, ACCOUNT_COOLDOWN_SECS)
     }
 
     /// Soft rate limit: cool down briefly and do NOT touch the consecutive
     /// failure counter. A rate limit is not a bad cookie.
     pub fn mark_rate_limited(&self, i: usize, retry_after: Option<u64>) {
-        if self.accounts.is_empty() {
-            return;
+        if let Some(acc) = self.account_at(i) {
+            let secs = retry_after
+                .map(|s| s.min(RATE_LIMIT_COOLDOWN_MAX_SECS))
+                .unwrap_or(RATE_LIMIT_COOLDOWN_SECS);
+            acc.cooldown_until
+                .store(unix_now().saturating_add(secs), Ordering::Relaxed);
         }
-        let idx = i % self.accounts.len();
-        let secs = retry_after
-            .map(|s| s.min(RATE_LIMIT_COOLDOWN_MAX_SECS))
-            .unwrap_or(RATE_LIMIT_COOLDOWN_SECS);
-        self.set_cooldown(idx, secs);
     }
 
     /// Checkpoint / recovery block: long cooldown, and count it as a failure so
     /// the admin alert fires when the bad-account threshold is reached.
     pub fn mark_checkpointed(&self, i: usize) -> u64 {
-        if self.accounts.is_empty() {
-            return 0;
-        }
-        let idx = i % self.accounts.len();
-        self.set_cooldown(idx, CHECKPOINT_COOLDOWN_SECS);
-        self.consecutive_failures[idx].fetch_add(1, Ordering::Relaxed) + 1
+        self.record_failure(i, CHECKPOINT_COOLDOWN_SECS)
     }
 
     /// Mark the account at `i` (mod len) as healthy — clears the cooldown
     /// and resets the consecutive-failure counter.
     pub fn mark_ok(&self, i: usize) {
-        if self.accounts.is_empty() {
-            return;
+        if let Some(acc) = self.account_at(i) {
+            acc.cooldown_until.store(0, Ordering::Relaxed);
+            acc.consecutive_failures.store(0, Ordering::Relaxed);
         }
-        let idx = i % self.accounts.len();
-        self.cooldown_until[idx].store(0, Ordering::Relaxed);
-        self.consecutive_failures[idx].store(0, Ordering::Relaxed);
     }
 
     /// Reset the consecutive-failure counter without clearing cooldown.
     /// Used after firing an admin notification, so we re-alert if the
     /// account fails another N times rather than spamming every request.
     pub fn reset_failure_count(&self, i: usize) {
-        if self.accounts.is_empty() {
-            return;
+        if let Some(acc) = self.account_at(i) {
+            acc.consecutive_failures.store(0, Ordering::Relaxed);
         }
-        self.consecutive_failures[i % self.accounts.len()].store(0, Ordering::Relaxed);
     }
 
     /// True if the account at `i` is currently in cooldown.
     pub fn in_cooldown(&self, i: usize) -> bool {
-        if self.accounts.is_empty() {
+        let Some(acc) = self.account_at(i) else {
             return false;
-        }
-        let until = self.cooldown_until[i % self.accounts.len()].load(Ordering::Relaxed);
-        if until == 0 {
-            return false;
-        }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        now < until
+        };
+        let until = acc.cooldown_until.load(Ordering::Relaxed);
+        until != 0 && unix_now() < until
     }
 
     /// Label of the account at `i` (for logging).
     pub fn label_at(&self, i: usize) -> Option<&str> {
-        if self.accounts.is_empty() {
-            return None;
-        }
-        Some(&self.accounts[i % self.accounts.len()].label)
+        self.account_at(i).map(|acc| acc.label.as_str())
     }
 
     /// Carry runtime state from the jar a SIGHUP reload replaces. Affinity
@@ -427,15 +383,19 @@ impl CookieJar {
     /// usually the fix for them, so it starts clean.
     pub fn inherit_state(&self, old: &CookieJar) {
         let index_of = |label: &str| self.accounts.iter().position(|a| a.label == label);
-        for (j, previous) in old.accounts.iter().enumerate() {
+        for previous in &old.accounts {
             let Some(i) = index_of(&previous.label) else {
                 continue;
             };
             if previous.header_value() == self.accounts[i].header_value() {
-                let until = old.cooldown_until[j].load(Ordering::Relaxed);
-                let failures = old.consecutive_failures[j].load(Ordering::Relaxed);
-                self.cooldown_until[i].store(until, Ordering::Relaxed);
-                self.consecutive_failures[i].store(failures, Ordering::Relaxed);
+                let until = previous.cooldown_until.load(Ordering::Relaxed);
+                let failures = previous.consecutive_failures.load(Ordering::Relaxed);
+                self.accounts[i]
+                    .cooldown_until
+                    .store(until, Ordering::Relaxed);
+                self.accounts[i]
+                    .consecutive_failures
+                    .store(failures, Ordering::Relaxed);
             }
         }
         let (Ok(previous), Ok(mut current)) = (old.affinity.lock(), self.affinity.lock()) else {

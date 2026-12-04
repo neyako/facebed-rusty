@@ -58,8 +58,8 @@ impl EmbedCache {
         self.activity.insert(id, post, now);
     }
 
-    /// Insert an alias entry that expires no later than `expires_at` so a cache
-    /// hit via a new share token cannot extend the original post's TTL.
+    /// Bind an Activity alias entry expiring no later than `expires_at` so a
+    /// share-alias lookup never extends the canonical entry's TTL.
     pub fn insert_activity_until(
         &mut self,
         id: &str,

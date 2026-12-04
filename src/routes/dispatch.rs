@@ -36,12 +36,12 @@ static RE_REEL_TWO_SEGMENTS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/?reel/[0-9]+/[0-9]+/?$").unwrap());
 // Only match bare `videos/<id>` (no Page prefix). Page-scoped video posts like
 // `<page>/videos/<slug>/<id>` are real video viewer pages — not reels — and
-// FB serves them with a watch-style JSON shape that the JsonPost root walker
-// can't handle. Routed below to VideoWatchParser via [`RE_PAGE_VIDEO`].
+// FB serves them with a watch-style JSON shape that `json_post`'s root walker
+// can't handle. Routed below to `video_watch` via [`RE_PAGE_VIDEO`].
 static RE_VIDEOS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/?videos/(?:[^/]+/)?(\d+)").unwrap());
 // `<page>/videos/<slug?>/<id>/` — FB Page video post viewer. Same JSON shape
-// as /watch?v=<id>, so route to VideoWatchParser.
+// as /watch?v=<id>, so route to `video_watch`.
 static RE_PAGE_VIDEO: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/?[a-zA-Z0-9\-._]+/videos/(?:[^/]+/)?\d+").unwrap());
 static RE_SLUGGED_PHOTO: LazyLock<Regex> =
@@ -158,7 +158,7 @@ pub(super) fn select_kind(working: &str) -> Option<ParserKind> {
 }
 
 /// `type=3` marks image-in-comment photo links (and, it turns out, plain
-/// album photos; [`PhotocomParser`] falls back to a single-photo embed).
+/// album photos; `photocom` falls back to a single-photo embed).
 fn is_photocom(path: &str) -> bool {
     Url::parse(&url_clean::ensure_absolute(path))
         .map(|url| {
@@ -171,29 +171,8 @@ fn is_photocom(path: &str) -> bool {
 /// Drop comment_id/reply_comment_id so a failed comment lookup can re-dispatch
 /// as the plain post/video it hangs off.
 pub(super) fn strip_comment_id(path: &str) -> String {
-    let Ok(url) = Url::parse(&url_clean::ensure_absolute(path)) else {
-        return path.to_owned();
-    };
-    let kept: Vec<(String, String)> = url
-        .query_pairs()
-        .filter(|(k, _)| k != "comment_id" && k != "reply_comment_id")
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-    let mut out = url.path().trim_start_matches('/').to_owned();
-    if !kept.is_empty() {
-        let mut tmp = Url::parse("https://www.facebook.com").unwrap();
-        {
-            let mut qp = tmp.query_pairs_mut();
-            for (k, v) in &kept {
-                qp.append_pair(k, v);
-            }
-        }
-        if let Some(q) = tmp.query() {
-            out.push('?');
-            out.push_str(q);
-        }
-    }
-    out
+    url_clean::filter_query(path, |k| k != "comment_id" && k != "reply_comment_id")
+        .unwrap_or_else(|| path.to_owned())
 }
 
 fn group_multi_permalink_path(s: &str) -> Option<String> {

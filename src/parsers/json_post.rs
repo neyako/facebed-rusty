@@ -1,8 +1,11 @@
 use crate::error::{FacebedError, FacebedResult};
-use crate::fetch::{FetchedPage, JsonBlockText, PARTIAL_STREAM_DEADLINE};
+use crate::fetch::{
+    FetchedPage, JsonBlockText, CANONICAL_LINK_SEL, OG_URL_SEL, PARTIAL_STREAM_DEADLINE,
+};
 use crate::jq;
 use crate::parsers::util::{
-    contains_bytes, interaction_counts_with_reaction_ids, JsonBlockScanner, Story,
+    contains_bytes, interaction_counts_with_reaction_ids, parse_timestamp, value_matches_id,
+    JsonBlockScanner, Story,
 };
 use crate::parsers::{banned_post, ParsedPost, ParserCtx};
 use crate::url_clean::{self, ensure_absolute};
@@ -11,75 +14,57 @@ use serde_json::Value;
 use std::sync::LazyLock;
 use url::Url;
 
-pub struct JsonPostParser;
-
 struct ParsedPostDraft {
     post: ParsedPost,
     unresolved_author_id: Option<String>,
 }
 
-impl JsonPostParser {
-    /// Scrape and parse a post without running the optional `profile.php`
-    /// author-handle lookup yet. Returns `(post, unresolved_author_id)` so the
-    /// caller can run the lookup after the account race wins and in parallel
-    /// with the video size probe.
-    pub(crate) async fn process_draft(
-        &self,
-        ctx: &ParserCtx,
-        post_path: &str,
-    ) -> FacebedResult<(ParsedPost, Option<String>)> {
-        let post_id = extract_post_id(post_path);
-        let partial_mode = post_id.as_deref().and_then(partial_fetch_mode);
-        if let Some(mode) = partial_mode {
-            let pid = post_id.clone().unwrap_or_default();
-            let mut scanner = PostBlockScanner::default();
-            let mut partial_draft: Option<ParsedPostDraft> = None;
-            {
-                let page = ctx
-                    .fetcher
-                    .fetch_until(
-                        post_path,
-                        Some(PARTIAL_STREAM_DEADLINE),
-                        |bytes| match &mode {
-                            PartialFetchMode::PostId => scanner.found_match(bytes, &pid),
-                            PartialFetchMode::PermalinkNode => {
-                                scanner.found_permalink_target(bytes)
-                            }
-                        },
-                    )
-                    .await?;
-                match parse_page(ctx, post_path, post_id.as_deref(), &page) {
-                    Ok(draft) => partial_draft = Some(draft),
-                    Err(e) if page.is_partial() => {
-                        // Deadline-cut pages are prefixes of a gated-group
-                        // shell: Facebook slow-drips a page with no post data
-                        // at all, so the scanner never matched. Retrying the
-                        // full fetch would burn the rest of the Discord
-                        // budget re-reading the same shell — classify as
-                        // no-data instead of timing out.
-                        if page.was_cut_by_deadline()
-                            && !page_has_post_root(page.json_block_texts())
-                        {
-                            return Err(FacebedError::no_data(format!(
-                                "facebook served a gated or throttled shell for {post_path} (cut)"
-                            )));
-                        }
-                        tracing::warn!(path = %post_path, error = %e, "partial post parse failed; retrying full fetch");
-                    }
-                    Err(e) => return Err(e),
+/// Scrape and parse a post without running the optional `profile.php`
+/// author-handle lookup yet. Returns `(post, unresolved_author_id)` so the
+/// caller can run the lookup after the account race wins and in parallel
+/// with the video size probe.
+pub(crate) async fn process_draft(
+    ctx: &ParserCtx,
+    post_path: &str,
+) -> FacebedResult<(ParsedPost, Option<String>)> {
+    let post_id = extract_post_id(post_path);
+    if let Some(mode) = post_id.as_deref().and_then(partial_fetch_mode) {
+        let pid = post_id.as_deref().unwrap_or_default();
+        let mut scanner = PostBlockScanner::default();
+        let page = ctx
+            .fetcher
+            .fetch_until(
+                post_path,
+                Some(PARTIAL_STREAM_DEADLINE),
+                |bytes| match mode {
+                    PartialFetchMode::PostId => scanner.found_match(bytes, pid),
+                    PartialFetchMode::PermalinkNode => scanner.found_permalink_target(bytes),
+                },
+            )
+            .await?;
+        match parse_page(ctx, post_path, post_id.as_deref(), &page) {
+            Ok(draft) => return Ok((draft.post, draft.unresolved_author_id)),
+            Err(e) if page.is_partial() => {
+                // Deadline-cut pages are prefixes of a gated-group
+                // shell: Facebook slow-drips a page with no post data
+                // at all, so the scanner never matched. Retrying the
+                // full fetch would burn the rest of the Discord
+                // budget re-reading the same shell — classify as
+                // no-data instead of timing out.
+                if page.was_cut_by_deadline() && !page_has_post_root(page.json_block_texts()) {
+                    return Err(FacebedError::no_data(format!(
+                        "facebook served a gated or throttled shell for {post_path} (cut)"
+                    )));
                 }
+                tracing::warn!(path = %post_path, error = %e, "partial post parse failed; retrying full fetch");
             }
-            if let Some(draft) = partial_draft {
-                return Ok((draft.post, draft.unresolved_author_id));
-            }
+            Err(e) => return Err(e),
         }
-
-        let draft = {
-            let page = ctx.fetcher.fetch(post_path).await?;
-            parse_page(ctx, post_path, post_id.as_deref(), &page)?
-        };
-        Ok((draft.post, draft.unresolved_author_id))
     }
+
+    let page = ctx.fetcher.fetch(post_path).await?;
+    let draft = parse_page(ctx, post_path, post_id.as_deref(), &page)?;
+    Ok((draft.post, draft.unresolved_author_id))
 }
 
 pub(crate) fn parse_fetched_post(
@@ -134,10 +119,7 @@ fn parse_page(
     let post_date = root
         .pointer("/context_layout/story/comet_sections/metadata")
         .and_then(|m| jq::first(m, "creation_time"))
-        .and_then(|v| {
-            v.as_i64()
-                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-        })
+        .and_then(parse_timestamp)
         .unwrap_or(0);
 
     let story = Story::from_json(story_json)?;
@@ -147,7 +129,7 @@ fn parse_page(
     } else {
         story.url.clone()
     };
-    let post_content = story.get_text().trim().to_owned();
+    let post_content = story.text.trim().to_owned();
     let group_handle = group_handle_from_post_path(post_path).map(str::to_owned);
     let embedded_handle = story.author_handle.clone();
     let unresolved_author_id = embedded_handle
@@ -290,7 +272,7 @@ fn get_post_json_for_page<'a>(
 fn story_matches_post_id(story: &Value, post_id: &str) -> bool {
     story
         .get("post_id")
-        .is_some_and(|value| crate::parsers::util::value_matches_id(value, post_id))
+        .is_some_and(|value| value_matches_id(value, post_id))
         || story
             .get("wwwURL")
             .and_then(Value::as_str)
@@ -299,23 +281,15 @@ fn story_matches_post_id(story: &Value, post_id: &str) -> bool {
             == Some(post_id)
 }
 
-static PAGE_CANONICAL_LINK_SEL: LazyLock<scraper::Selector> =
-    LazyLock::new(|| scraper::Selector::parse(r#"link[rel="canonical"]"#).unwrap());
-static PAGE_OG_URL_SEL: LazyLock<scraper::Selector> =
-    LazyLock::new(|| scraper::Selector::parse(r#"meta[property="og:url"]"#).unwrap());
-
 fn canonical_page_post_id(html: &scraper::Html) -> Option<String> {
-    [
-        (&*PAGE_CANONICAL_LINK_SEL, "href"),
-        (&*PAGE_OG_URL_SEL, "content"),
-    ]
-    .into_iter()
-    .find_map(|(selector, attribute)| {
-        html.select(selector)
-            .next()
-            .and_then(|element| element.value().attr(attribute))
-            .and_then(canonical_story_post_id)
-    })
+    [(&*CANONICAL_LINK_SEL, "href"), (&*OG_URL_SEL, "content")]
+        .into_iter()
+        .find_map(|(selector, attribute)| {
+            html.select(selector)
+                .next()
+                .and_then(|element| element.value().attr(attribute))
+                .and_then(canonical_story_post_id)
+        })
 }
 
 #[cfg(test)]
