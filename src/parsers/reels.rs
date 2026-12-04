@@ -548,8 +548,10 @@ fn owner_from_node(node: &Value) -> Option<Value> {
             }
         }
     }
-    if let Some(owner) = jq::all(node, "short_form_video_context")
+    if let Some(owner) = node
+        .get("short_form_video_context")
         .into_iter()
+        .chain(jq::all(node, "short_form_video_context"))
         .flat_map(|ctx| {
             ctx.get("video_owner")
                 .into_iter()
@@ -856,6 +858,30 @@ mod tests {
         assert_eq!(
             owner.get("name").and_then(Value::as_str),
             Some("Direct Context Owner")
+        );
+        assert_eq!(author_id_in_node(&owner).as_deref(), Some("right"));
+    }
+
+    #[test]
+    fn owner_lookup_prefers_own_short_form_context_over_sibling_recommendation_context() {
+        let content = json!({
+            "id": "123",
+            "aaa_recommendation": {
+                "short_form_video_context": {
+                    "video_owner": {"id": "wrong", "name": "Recommended Owner"}
+                }
+            },
+            "short_form_video_context": {
+                "nested": {
+                    "video_owner": {"id": "right", "name": "Target Context Owner"}
+                }
+            }
+        });
+
+        let owner = find_owner_with_name(&[], &content, "123").unwrap();
+        assert_eq!(
+            owner.get("name").and_then(Value::as_str),
+            Some("Target Context Owner")
         );
         assert_eq!(author_id_in_node(&owner).as_deref(), Some("right"));
     }

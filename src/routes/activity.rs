@@ -125,28 +125,53 @@ fn start_activity(
         let result = tokio::time::timeout(
             DISCORD_RESPONSE_BUDGET,
             crate::fetch::RESPONSE_DEADLINE.scope(started + DISCORD_RESPONSE_BUDGET, async {
-                let (routed_path, kind) = match direct_target {
-                    Some(target) => target,
+                let (routed_path, kind, resolved_id) = match direct_target {
+                    Some((path, kind)) => (path, kind, None),
                     None => resolve_share_activity_target(&state, &decoded_path).await?,
                 };
+                let routed_id =
+                    crate::activity::status_id(&url_clean::ensure_absolute(&routed_path));
+                if resolved_id.is_some() {
+                    if let Ok(mut cache) = state.embed_cache.lock() {
+                        let now = Instant::now();
+                        if let Some((post, expires_at)) = routed_id
+                            .as_deref()
+                            .and_then(|rid| cache.get_activity_with_expiry(rid, now))
+                            .or_else(|| {
+                                resolved_id
+                                    .as_deref()
+                                    .and_then(|rid| cache.get_activity_with_expiry(rid, now))
+                            })
+                        {
+                            return Ok::<_, FacebedError>((routed_path, post, Some(expires_at)));
+                        }
+                    }
+                }
                 let post = scrape_with_accounts(&state, &routed_path, kind).await?;
-                Ok::<_, FacebedError>((routed_path, post))
+                Ok::<_, FacebedError>((routed_path, post, None))
             }),
         )
         .await;
         let status = match result {
-            Ok(Ok((routed_path, post))) => {
+            Ok(Ok((routed_path, post, cached_expiry))) => {
                 if let Ok(mut cache) = state.embed_cache.lock() {
                     let now = Instant::now();
-                    if let Some(canonical_id) = crate::activity::status_id(&post.url) {
-                        cache.insert_activity(&canonical_id, post.clone(), now);
+                    match cached_expiry {
+                        Some(expires_at) => {
+                            cache.insert_activity_until(&id, post, now, expires_at);
+                        }
+                        None => {
+                            if let Some(canonical_id) = crate::activity::status_id(&post.url) {
+                                cache.insert_activity(&canonical_id, post.clone(), now);
+                            }
+                            if let Some(routed_id) = crate::activity::status_id(
+                                &url_clean::ensure_absolute(&routed_path),
+                            ) {
+                                cache.insert_activity(&routed_id, post.clone(), now);
+                            }
+                            cache.insert_activity(&id, post, now);
+                        }
                     }
-                    if let Some(routed_id) =
-                        crate::activity::status_id(&url_clean::ensure_absolute(&routed_path))
-                    {
-                        cache.insert_activity(&routed_id, post.clone(), now);
-                    }
-                    cache.insert_activity(&id, post, now);
                 }
                 StatusCode::OK
             }
@@ -165,7 +190,7 @@ fn start_activity(
 async fn resolve_share_activity_target(
     state: &AppState,
     path: &str,
-) -> Result<(String, ParserKind), FacebedError> {
+) -> Result<(String, ParserKind, Option<String>), FacebedError> {
     let share_path = url_clean::clean_path(path);
     let cached = state
         .embed_cache
@@ -184,8 +209,11 @@ async fn resolve_share_activity_target(
             resolved
         }
     };
+    let resolved_id = crate::activity::status_id(&url_clean::ensure_absolute(&resolved));
     let cleaned = url_clean::clean_path(&resolved);
-    route_activity_path(&cleaned).map_err(|_| FacebedError::no_data("unsupported share target"))
+    let (routed, kind) = route_activity_path(&cleaned)
+        .map_err(|_| FacebedError::no_data("unsupported share target"))?;
+    Ok((routed, kind, resolved_id))
 }
 
 fn route_activity_path(path: &str) -> Result<(String, ParserKind), StatusCode> {
@@ -485,17 +513,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn activity_serves_cached_shareable_url_and_coalesces_cold_share_id() {
+    async fn activity_serves_cached_shareable_url_and_reuses_canonical_cache_for_share_alias() {
         let state = test_state();
         let mut post = activity_post();
         post.url = "https://www.facebook.com/share/r/123456/".into();
         let id = crate::activity::status_id(&post.url).unwrap();
         let expected = crate::activity::status_json(&id, &post, "");
+        let now = Instant::now();
         state
             .embed_cache
             .lock()
             .unwrap()
-            .insert_activity(&id, post, Instant::now());
+            .insert_activity(&id, post, now);
 
         // Warm hit on a reel whose shareable_url is a `/share/r/` link.
         let response = router(state.clone())
@@ -511,13 +540,54 @@ mod tests {
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert_eq!(&body[..], expected.as_bytes());
 
-        // Cold share status ID starts and coalesces a scrape instead of 404.
+        // Cold share alias resolves to a warm canonical Activity entry without
+        // hitting Facebook and without extending the canonical TTL.
         state.fetch_limit.add_permits(1);
-        let cold_id =
-            crate::activity::status_id("https://www.facebook.com/share/r/cold999/").unwrap();
-        let first = super::start_activity(&state, &cold_id).expect("cold share activity scrape");
-        let second = super::start_activity(&state, &cold_id).expect("coalesced share scrape");
-        assert!(first.same_channel(&second));
+        let canonical = "groups/example/posts/123";
+        let canonical_id =
+            crate::activity::status_id(&crate::url_clean::ensure_absolute(canonical)).unwrap();
+        let canonical_post = activity_post();
+        let inserted_at = Instant::now();
+        let original_expiry = {
+            let mut cache = state.embed_cache.lock().unwrap();
+            cache.insert_share(
+                "share/p/tokenB".into(),
+                format!("{canonical}?rdid=tracking123"),
+                inserted_at,
+            );
+            cache.insert_activity(&canonical_id, canonical_post.clone(), inserted_at);
+            cache
+                .get_activity_with_expiry(&canonical_id, inserted_at)
+                .unwrap()
+                .1
+        };
+
+        let share_id =
+            crate::activity::status_id("https://www.facebook.com/share/p/tokenB").unwrap();
+        let response = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/statuses/{share_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            &body[..],
+            crate::activity::status_json(&share_id, &canonical_post, "").as_bytes()
+        );
+        let mut cache = state.embed_cache.lock().unwrap();
+        let (_, canonical_expiry_after) = cache
+            .get_activity_with_expiry(&canonical_id, inserted_at)
+            .unwrap();
+        let (_, alias_expiry) = cache
+            .get_activity_with_expiry(&share_id, inserted_at)
+            .unwrap();
+        assert_eq!(canonical_expiry_after, original_expiry);
+        assert!(alias_expiry <= original_expiry);
     }
 
     #[test]

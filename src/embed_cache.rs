@@ -46,7 +46,29 @@ impl EmbedCache {
         self.activity.get(id, now)
     }
 
+    pub fn get_activity_with_expiry(
+        &mut self,
+        id: &str,
+        now: Instant,
+    ) -> Option<(crate::parsers::ParsedPost, Instant)> {
+        self.activity.get_with_expiry(id, now)
+    }
+
     pub fn insert_activity(&mut self, id: &str, post: crate::parsers::ParsedPost, now: Instant) {
         self.activity.insert(id, post, now);
+    }
+
+    /// Bind an Activity alias entry expiring no later than `expires_at` so a
+    /// share-alias lookup never extends the canonical entry's TTL.
+    pub fn insert_activity_until(
+        &mut self,
+        id: &str,
+        post: crate::parsers::ParsedPost,
+        now: Instant,
+        expires_at: Instant,
+    ) {
+        if let Some(remaining) = expires_at.checked_duration_since(now) {
+            self.activity.insert_for(id, post, now, remaining);
+        }
     }
 }
