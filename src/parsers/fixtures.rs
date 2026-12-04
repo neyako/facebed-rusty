@@ -28,8 +28,7 @@ pub(super) fn ctx() -> ParserCtx {
         crate::cookies::CookieJar::empty(),
     ));
     ParserCtx {
-        fetcher: Arc::new(crate::fetch::Fetcher::new(cookies.clone()).unwrap()),
-        cookies,
+        fetcher: Arc::new(crate::fetch::Fetcher::new(cookies).unwrap()),
         config: Arc::new(arc_swap::ArcSwap::from_pointee(
             crate::config::Config::default(),
         )),

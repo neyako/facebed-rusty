@@ -1,6 +1,4 @@
 use crate::config::Config;
-use crate::cookies::CookieJar;
-use crate::error::FacebedResult;
 use crate::fetch::Fetcher;
 use std::sync::Arc;
 
@@ -84,9 +82,18 @@ pub struct ParsedPost {
     pub thumbnail: Option<String>,
 }
 
+impl ParsedPost {
+    /// Named vanity handle if valid, otherwise numeric author ID.
+    pub fn display_handle(&self) -> Option<&str> {
+        self.author_handle
+            .as_deref()
+            .filter(|handle| crate::fetch::is_named_handle(handle))
+            .or(self.author_id.as_deref())
+    }
+}
+
 pub struct ParserCtx {
     pub fetcher: Arc<Fetcher>,
-    pub cookies: Arc<arc_swap::ArcSwap<CookieJar>>,
     pub config: Arc<arc_swap::ArcSwap<Config>>,
 }
 
@@ -119,10 +126,6 @@ pub fn banned_post(url: &str) -> ParsedPost {
         video_links: Vec::new(),
         thumbnail: None,
     }
-}
-
-pub(crate) trait Parser {
-    async fn process(&self, ctx: &ParserCtx, post_path: &str) -> FacebedResult<ParsedPost>;
 }
 
 #[cfg(test)]

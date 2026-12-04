@@ -2,14 +2,13 @@ use crate::error::{FacebedError, FacebedResult};
 use crate::fetch::{get_json_blocks, EarlyFetch, FetchedPage};
 use crate::jq;
 use crate::parsers::util::{
-    author_avatar_in_node, author_handle_in_node, author_id_in_node, contains_bytes, human_format,
-    thumbnail_in_node, val_str_at, JsonBlockScanner,
+    author_avatar_in_node, author_handle_in_node, author_id_in_node, contains_bytes, contains_id,
+    direct_video_link, find_in_object_with_id, human_format, parse_timestamp, thumbnail_in_node,
+    val_str_at, JsonBlockScanner,
 };
-use crate::parsers::{banned_post, ParsedPost, Parser, ParserCtx};
+use crate::parsers::{banned_post, ParsedPost, ParserCtx};
 use serde_json::Value;
 use std::collections::HashSet;
-
-pub struct ReelsParser;
 
 struct SelectedContentNode {
     media: Value,
@@ -17,17 +16,15 @@ struct SelectedContentNode {
     video_id: String,
 }
 
-impl Parser for ReelsParser {
-    async fn process(&self, ctx: &ParserCtx, post_path: &str) -> FacebedResult<ParsedPost> {
-        let mut early = EarlyReel::new(post_path);
-        match ctx
-            .fetcher
-            .fetch_until_with(post_path, None, |bytes| early.try_complete(ctx, bytes))
-            .await?
-        {
-            EarlyFetch::Early(post) => Ok(post),
-            EarlyFetch::Full(page) => parse_reel(ctx, post_path, &page),
-        }
+pub(crate) async fn process(ctx: &ParserCtx, post_path: &str) -> FacebedResult<ParsedPost> {
+    let mut early = EarlyReel::new(post_path);
+    match ctx
+        .fetcher
+        .fetch_until_with(post_path, None, |bytes| early.try_complete(ctx, bytes))
+        .await?
+    {
+        EarlyFetch::Early(post) => Ok(post),
+        EarlyFetch::Full(page) => parse_reel(ctx, post_path, &page),
     }
 }
 
@@ -170,7 +167,7 @@ pub(crate) fn parse_reel(
     } else {
         val_str_at(&owner, "name").unwrap_or("").to_owned()
     };
-    let owner_id = owner_id_for_post(&owner).ok_or_else(|| {
+    let owner_id = author_id_in_node(&owner).ok_or_else(|| {
         FacebedError::parse_with(
             "Invalid reels link (own)",
             page.html.clone(),
@@ -226,28 +223,7 @@ pub(crate) fn parse_reel(
 fn find_avatar_for_author_id(blocks: &[Value], author_id: &str) -> Option<String> {
     blocks
         .iter()
-        .find_map(|block| find_avatar_node(block, author_id))
-}
-
-fn find_avatar_node(node: &Value, author_id: &str) -> Option<String> {
-    match node {
-        Value::Object(map) => {
-            if node
-                .get("id")
-                .is_some_and(|id| crate::parsers::util::value_matches_id(id, author_id))
-            {
-                if let Some(avatar) = author_avatar_in_node(node) {
-                    return Some(avatar);
-                }
-            }
-            map.values()
-                .find_map(|child| find_avatar_node(child, author_id))
-        }
-        Value::Array(values) => values
-            .iter()
-            .find_map(|child| find_avatar_node(child, author_id)),
-        _ => None,
-    }
+        .find_map(|block| find_in_object_with_id(block, author_id, &author_avatar_in_node))
 }
 
 /// Bug-1 fix: relax the selector. Old Python code required `browser_native_sd_url + creation_story`
@@ -343,11 +319,7 @@ fn find_creation_story_media(blocks: &[Value], target_video_id: &str) -> Option<
                 if !matches_target_delivery(media, target_video_id) {
                     continue;
                 }
-                let Some(owner_id) = media
-                    .get("owner")
-                    .and_then(owner_id_for_post)
-                    .filter(|id| !id.is_empty())
-                else {
+                let Some(owner_id) = media.get("owner").and_then(author_id_in_node) else {
                     continue;
                 };
                 candidates.push((media, owner_id));
@@ -417,7 +389,7 @@ fn collect_target_media_contexts<'a>(
                     .get("actors")
                     .and_then(Value::as_array)
                     .and_then(|actors| actors.first())
-                    .and_then(owner_id_for_post)
+                    .and_then(author_id_in_node)
                     .is_some_and(|id| id == owner_id)
             {
                 contexts.push(node);
@@ -533,73 +505,9 @@ fn find_video_link(
     if target_video_id.is_empty() {
         return None;
     }
-    for bloc in blocks {
-        if let Some(link) = find_target_video_link(bloc, target_video_id) {
-            return Some(link);
-        }
-    }
-    None
-}
-
-fn find_target_video_link(node: &Value, target_video_id: &str) -> Option<String> {
-    match node {
-        Value::Object(map) => {
-            if node
-                .get("id")
-                .is_some_and(|id| crate::parsers::util::value_matches_id(id, target_video_id))
-            {
-                if let Some(link) = direct_video_link(node) {
-                    return Some(link);
-                }
-            }
-            map.values()
-                .find_map(|child| find_target_video_link(child, target_video_id))
-        }
-        Value::Array(values) => values
-            .iter()
-            .find_map(|child| find_target_video_link(child, target_video_id)),
-        _ => None,
-    }
-}
-
-fn direct_video_link(node: &Value) -> Option<String> {
-    if let Some(progressive_urls) = node
-        .get("videoDeliveryResponseFragment")
-        .and_then(|fragment| fragment.get("videoDeliveryResponseResult"))
-        .and_then(|result| result.get("progressive_urls"))
-        .and_then(Value::as_array)
-    {
-        for entry in progressive_urls {
-            if let Some(url) = entry
-                .get("progressive_url")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-            {
-                return Some(url.to_owned());
-            }
-        }
-    }
-    if let Some(legacy) = node.get("videoDeliveryLegacyFields") {
-        for key in ["browser_native_hd_url", "browser_native_sd_url"] {
-            if let Some(url) = legacy
-                .get(key)
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-            {
-                return Some(url.to_owned());
-            }
-        }
-    }
-    for key in ["playable_url_quality_hd", "playable_url"] {
-        if let Some(url) = node
-            .get(key)
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-        {
-            return Some(url.to_owned());
-        }
-    }
-    None
+    blocks
+        .iter()
+        .find_map(|bloc| find_in_object_with_id(bloc, target_video_id, &direct_video_link))
 }
 
 /// Prefer the owner attached to the matched video node. FB pages include
@@ -608,35 +516,12 @@ fn find_owner_with_name(blocks: &[Value], content_node: &Value, video_id: &str) 
     if let Some(owner) = owner_from_node(content_node) {
         return Some(owner);
     }
-    if !video_id.is_empty() {
-        for bloc in blocks {
-            if let Some(owner) = owner_linked_to_id(bloc, video_id) {
-                return Some(owner);
-            }
-        }
+    if video_id.is_empty() {
+        return None;
     }
-    None
-}
-
-fn owner_linked_to_id(node: &Value, video_id: &str) -> Option<Value> {
-    match node {
-        Value::Object(map) => {
-            if node
-                .get("id")
-                .is_some_and(|id| crate::parsers::util::value_matches_id(id, video_id))
-            {
-                if let Some(owner) = owner_from_node(node) {
-                    return Some(owner);
-                }
-            }
-            map.values()
-                .find_map(|child| owner_linked_to_id(child, video_id))
-        }
-        Value::Array(values) => values
-            .iter()
-            .find_map(|child| owner_linked_to_id(child, video_id)),
-        _ => None,
-    }
+    blocks
+        .iter()
+        .find_map(|bloc| find_in_object_with_id(bloc, video_id, &owner_from_node))
 }
 
 fn owner_from_node(node: &Value) -> Option<Value> {
@@ -663,10 +548,12 @@ fn owner_from_node(node: &Value) -> Option<Value> {
             }
         }
     }
-    if let Some(owner) = node.pointer_path_first(&["short_form_video_context", "video_owner"]) {
-        if owner_has_name(owner) {
-            return Some(owner.clone());
-        }
+    if let Some(owner) = jq::all(node, "short_form_video_context")
+        .into_iter()
+        .filter_map(|ctx| ctx.get("video_owner"))
+        .find(|owner| owner_has_name(owner))
+    {
+        return Some(owner.clone());
     }
     for key in ["video_owner", "owner"] {
         for owner in jq::all(node, key) {
@@ -681,14 +568,9 @@ fn owner_from_node(node: &Value) -> Option<Value> {
 fn owner_has_name(owner: &Value) -> bool {
     owner
         .get("name")
-        .and_then(|v| v.as_str())
-        .map(|s| !s.is_empty())
-        .unwrap_or(false)
-        && author_id_in_node(owner).is_some_and(|id| !id.is_empty())
-}
-
-fn owner_id_for_post(owner: &Value) -> Option<String> {
-    author_id_in_node(owner).filter(|id| !id.is_empty())
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+        && author_id_in_node(owner).is_some()
 }
 
 fn find_shareable_url(node: &Value) -> Option<String> {
@@ -709,10 +591,9 @@ fn find_shareable_url_from_blocks(blocks: &[Value], video_id: &str) -> Option<St
 }
 
 fn find_creation_time(node: &Value) -> Option<i64> {
-    jq::all(node, "creation_time").into_iter().find_map(|ct| {
-        ct.as_i64()
-            .or_else(|| ct.as_str().and_then(|s| s.parse().ok()))
-    })
+    jq::all(node, "creation_time")
+        .into_iter()
+        .find_map(parse_timestamp)
 }
 
 fn find_creation_time_from_blocks(blocks: &[Value], video_id: &str) -> Option<i64> {
@@ -720,21 +601,6 @@ fn find_creation_time_from_blocks(blocks: &[Value], video_id: &str) -> Option<i6
         .iter()
         .filter(|block| contains_id(block, video_id))
         .find_map(find_creation_time)
-}
-
-fn contains_id(node: &Value, video_id: &str) -> bool {
-    if video_id.is_empty() {
-        return false;
-    }
-    match node {
-        Value::Object(map) => {
-            node.get("id")
-                .is_some_and(|id| crate::parsers::util::value_matches_id(id, video_id))
-                || map.values().any(|child| contains_id(child, video_id))
-        }
-        Value::Array(values) => values.iter().any(|child| contains_id(child, video_id)),
-        _ => false,
-    }
 }
 
 fn find_message_text(blocks: &[Value], content_node: &Value, video_id: &str) -> String {
@@ -816,27 +682,9 @@ fn get_reaction_counts(
     is_ig: bool,
     video_id: &str,
 ) -> Option<(String, String, String)> {
-    let mut matched: Vec<&Value> = Vec::new();
-    for bloc in blocks {
-        if !jq::has(bloc, &["unified_reactors"]) {
-            continue;
-        }
-        let ids: Vec<String> = jq::all(bloc, "id")
-            .into_iter()
-            .filter_map(|v| match v {
-                Value::String(s) => Some(s.clone()),
-                Value::Number(n) => Some(n.to_string()),
-                _ => None,
-            })
-            .collect();
-        if ids.iter().any(|x| x == video_id) {
-            matched.push(bloc);
-        }
-    }
-    if matched.is_empty() {
-        return None;
-    }
-    let bloc = matched[0];
+    let bloc = blocks
+        .iter()
+        .find(|bloc| jq::has(bloc, &["unified_reactors"]) && contains_id(bloc, video_id))?;
 
     let feedback = jq::all(bloc, "feedback");
     let likes = feedback
@@ -877,55 +725,14 @@ fn get_reaction_counts(
     ))
 }
 
-/// Local helper extension because `Value::pointer` only supports JSON-pointer slash paths.
-trait ValueExt {
-    fn pointer_path_first<'a>(&'a self, segments: &[&str]) -> Option<&'a Value>;
-}
-
-impl ValueExt for Value {
-    fn pointer_path_first<'a>(&'a self, segments: &[&str]) -> Option<&'a Value> {
-        // find first nested object reachable by walking `segments` as keys
-        fn walk<'a>(v: &'a Value, segs: &[&str]) -> Option<&'a Value> {
-            if segs.is_empty() {
-                return Some(v);
-            }
-            match v {
-                Value::Object(map) => {
-                    if let Some(next) = map.get(segs[0]) {
-                        if let Some(found) = walk(next, &segs[1..]) {
-                            return Some(found);
-                        }
-                    }
-                    for x in map.values() {
-                        if let Some(found) = walk(x, segs) {
-                            return Some(found);
-                        }
-                    }
-                    None
-                }
-                Value::Array(arr) => {
-                    for x in arr {
-                        if let Some(found) = walk(x, segs) {
-                            return Some(found);
-                        }
-                    }
-                    None
-                }
-                _ => None,
-            }
-        }
-        walk(self, segments)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        contains_id, find_avatar_for_author_id, find_message_text, find_owner_with_name,
-        find_video_link, get_reaction_counts, is_deep_dive_shell, owner_has_name,
-        owner_id_for_post, reel_id_from_path, select_content_node,
+        find_avatar_for_author_id, find_message_text, find_owner_with_name, find_video_link,
+        get_reaction_counts, is_deep_dive_shell, owner_has_name, reel_id_from_path,
+        select_content_node,
     };
-    use crate::parsers::util::{author_avatar_in_node, author_id_in_node, val_str_at};
+    use crate::parsers::util::{author_avatar_in_node, author_id_in_node, contains_id, val_str_at};
     use serde_json::{json, Value};
 
     #[test]
@@ -1494,7 +1301,7 @@ mod tests {
         );
         let owner = find_owner_with_name(&blocks, &selected.context, &selected.video_id)
             .expect("target owner");
-        assert_eq!(owner_id_for_post(&owner).as_deref(), Some("target-owner"));
+        assert_eq!(author_id_in_node(&owner).as_deref(), Some("target-owner"));
     }
 
     #[test]
@@ -1814,7 +1621,7 @@ mod tests {
     fn numeric_actor_id_is_normalized_for_owner_ban_lookup() {
         let owner = json!({"id": 12345, "name": "Numeric Owner"});
 
-        assert_eq!(owner_id_for_post(&owner).as_deref(), Some("12345"));
+        assert_eq!(author_id_in_node(&owner).as_deref(), Some("12345"));
         assert!(owner_has_name(&owner));
     }
 

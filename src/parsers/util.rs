@@ -13,7 +13,7 @@ pub fn human_format(num: &Value) -> String {
             .parse::<i64>()
             .ok()
             .map(|n| n as f64)
-            .or_else(|| compact_count(s)),
+            .or_else(|| parse_compact_number(s, false)),
         _ => None,
     };
     let Some(n) = n_opt else {
@@ -68,17 +68,17 @@ fn format_exact_count(value: f64) -> String {
     formatted
 }
 
-fn compact_count(value: &str) -> Option<f64> {
-    let value = value.trim();
-    let (digits, multiplier) = match value.chars().last()?.to_ascii_uppercase() {
-        'K' => (&value[..value.len() - 1], 1_000.0),
-        'M' => (&value[..value.len() - 1], 1_000_000.0),
-        'B' => (&value[..value.len() - 1], 1_000_000_000.0),
-        'T' => (&value[..value.len() - 1], 1_000_000_000_000.0),
+fn parse_compact_number(value: &str, allow_plain_float: bool) -> Option<f64> {
+    let text = value.trim().replace(',', "");
+    let (digits, multiplier) = match text.chars().last()?.to_ascii_uppercase() {
+        'K' => (&text[..text.len() - 1], 1_000.0),
+        'M' => (&text[..text.len() - 1], 1_000_000.0),
+        'B' => (&text[..text.len() - 1], 1_000_000_000.0),
+        'T' => (&text[..text.len() - 1], 1_000_000_000_000.0),
+        _ if allow_plain_float => (text.as_str(), 1.0),
         _ => return None,
     };
-    let number = digits.parse::<f64>().ok()?;
-    let count = number * multiplier;
+    let count = digits.parse::<f64>().ok()? * multiplier;
     count.is_finite().then_some(count)
 }
 
@@ -100,6 +100,41 @@ pub fn value_matches_id(value: &Value, id: &str) -> bool {
 
 pub fn val_str_at<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(|x| x.as_str())
+}
+
+pub fn parse_timestamp(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+}
+
+/// Walk `node` and run `extract` on each object whose own `"id"` matches `target_id`.
+pub fn find_in_object_with_id<T>(
+    node: &Value,
+    target_id: &str,
+    extract: &impl Fn(&Value) -> Option<T>,
+) -> Option<T> {
+    match node {
+        Value::Object(map) => {
+            if node
+                .get("id")
+                .is_some_and(|id| value_matches_id(id, target_id))
+            {
+                if let Some(found) = extract(node) {
+                    return Some(found);
+                }
+            }
+            map.values()
+                .find_map(|child| find_in_object_with_id(child, target_id, extract))
+        }
+        Value::Array(values) => values
+            .iter()
+            .find_map(|child| find_in_object_with_id(child, target_id, extract)),
+        _ => None,
+    }
+}
+
+pub fn contains_id(node: &Value, target_id: &str) -> bool {
+    !target_id.is_empty() && find_in_object_with_id(node, target_id, &|_| Some(())).is_some()
 }
 
 pub fn b64_decode_ascii(s: &str) -> Option<String> {
@@ -177,8 +212,8 @@ pub fn author_avatar_in_node(node: &Value) -> Option<String> {
     None
 }
 
-/// `Story` from Python — used by JsonParser. Recursive: attached_story is the shared/quoted post.
-pub struct Story<'a> {
+/// `Story` from Python — used by json_post. Recursive: attached_story is the shared/quoted post.
+pub struct Story {
     pub author_name: String,
     pub author_handle: Option<String>,
     pub author_avatar_url: Option<String>,
@@ -187,11 +222,10 @@ pub struct Story<'a> {
     pub video_links: Vec<String>,
     pub url: String,
     pub author_id: String,
-    pub attached: Option<Box<Story<'a>>>,
-    _phantom: std::marker::PhantomData<&'a ()>,
+    pub attached: Option<Box<Story>>,
 }
 
-impl<'a> Story<'a> {
+impl Story {
     pub fn from_json(story_json: &Value) -> Result<Self, FacebedError> {
         let actors = story_json
             .get("actors")
@@ -254,18 +288,13 @@ impl<'a> Story<'a> {
             url,
             author_id,
             attached,
-            _phantom: std::marker::PhantomData,
         })
-    }
-
-    pub fn get_text(&self) -> String {
-        self.text.clone()
     }
 
     pub fn context(&self) -> Option<PostContext> {
         self.attached.as_deref().map(|attached| PostContext {
             author_name: attached.author_name.clone(),
-            text: attached.get_text().trim().to_owned(),
+            text: attached.text.trim().to_owned(),
             url: attached.url.clone(),
         })
     }
@@ -358,6 +387,49 @@ pub fn videos_from_post(post_json: &Value) -> Vec<String> {
         }
     }
     out
+}
+
+/// Direct (non-recursive) video URL extraction on a single media node. Used by
+/// target-bound parsers (`reels`, `video_watch`) so nested recommendation
+/// nodes cannot shadow the target video's delivery URL.
+pub fn direct_video_link(node: &Value) -> Option<String> {
+    if let Some(progressive_urls) = node
+        .get("videoDeliveryResponseFragment")
+        .and_then(|fragment| fragment.get("videoDeliveryResponseResult"))
+        .and_then(|result| result.get("progressive_urls"))
+        .and_then(Value::as_array)
+    {
+        for entry in progressive_urls {
+            if let Some(url) = entry
+                .get("progressive_url")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+            {
+                return Some(url.to_owned());
+            }
+        }
+    }
+    if let Some(legacy) = node.get("videoDeliveryLegacyFields") {
+        for key in ["browser_native_hd_url", "browser_native_sd_url"] {
+            if let Some(url) = legacy
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+            {
+                return Some(url.to_owned());
+            }
+        }
+    }
+    for key in ["playable_url_quality_hd", "playable_url"] {
+        if let Some(url) = node
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            return Some(url.to_owned());
+        }
+    }
+    None
 }
 
 /// Bug-1 fix lives here: probe the modern progressive_url shape AND the legacy
@@ -625,19 +697,8 @@ fn reaction_number(value: &Value) -> Option<f64> {
         .get("count")
         .unwrap_or(value)
         .as_f64()
-        .or_else(|| value.as_str().and_then(parse_reaction_number))?;
+        .or_else(|| value.as_str().and_then(|s| parse_compact_number(s, true)))?;
     value.is_finite().then_some(value)
-}
-
-fn parse_reaction_number(value: &str) -> Option<f64> {
-    let text = value.trim().to_ascii_uppercase().replace(',', "");
-    let (digits, multiplier) = match text.chars().last()? {
-        'K' => (&text[..text.len() - 1], 1_000.0),
-        'M' => (&text[..text.len() - 1], 1_000_000.0),
-        'B' => (&text[..text.len() - 1], 1_000_000_000.0),
-        _ => (text.as_str(), 1.0),
-    };
-    digits.parse::<f64>().ok().map(|number| number * multiplier)
 }
 
 #[cfg(test)]
@@ -954,7 +1015,7 @@ mod tests {
         }))
         .unwrap();
 
-        assert_eq!(story.get_text(), "outer text");
+        assert_eq!(story.text, "outer text");
         let context = story.context().unwrap();
         assert_eq!(context.author_name, "Inner");
         assert_eq!(context.text, "inner text");

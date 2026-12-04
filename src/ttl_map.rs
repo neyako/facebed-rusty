@@ -21,14 +21,9 @@ impl<V: Clone> TtlMap<V> {
 
     /// Value for `key` unless expired at `now`; expired entries are dropped.
     pub fn get(&mut self, key: &str, now: Instant) -> Option<V> {
-        self.get_with_expiry(key, now).map(|(value, _)| value)
-    }
-
-    /// Value and its original expiry for `key` unless expired at `now`.
-    pub fn get_with_expiry(&mut self, key: &str, now: Instant) -> Option<(V, Instant)> {
         let (value, expires_at) = self.entries.get(key)?;
         if now <= *expires_at {
-            return Some((value.clone(), *expires_at));
+            return Some(value.clone());
         }
         self.entries.remove(key);
         None

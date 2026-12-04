@@ -3,15 +3,13 @@ use crate::jq;
 use crate::parsers::json_post::parse_fetched_post;
 use crate::parsers::util::{
     author_avatar_in_node, author_handle_in_node, author_id_in_node, b64_decode_ascii,
-    human_format, images_from_post, thumbnail_in_node, val_str_at, video_link_in_node,
-    videos_from_post,
+    human_format, images_from_post, thumbnail_in_node, val_str_at, value_matches_id,
+    video_link_in_node, videos_from_post,
 };
-use crate::parsers::{banned_post, ParsedPost, Parser, ParserCtx, PostContext};
+use crate::parsers::{banned_post, ParsedPost, ParserCtx, PostContext};
 use crate::url_clean::ensure_absolute;
 use serde_json::Value;
 use url::Url;
-
-pub struct CommentParser;
 
 /// The `comment_id` query value, if present and non-empty.
 pub(crate) fn comment_id_in(path: &str) -> Option<String> {
@@ -49,10 +47,11 @@ fn candidate_comment_nodes(bloc: &Value) -> Vec<&Value> {
 }
 
 fn node_matches_id(node: &Value, comment_id: &str) -> bool {
-    match node.get("legacy_fbid") {
-        Some(Value::String(s)) if s == comment_id => return true,
-        Some(Value::Number(n)) if n.to_string() == comment_id => return true,
-        _ => {}
+    if node
+        .get("legacy_fbid")
+        .is_some_and(|v| value_matches_id(v, comment_id))
+    {
+        return true;
     }
     let needle = format!("comment_id={comment_id}");
     for url_val in jq::all(node, "url") {
@@ -160,32 +159,30 @@ fn parsed_post_from_comment(
     })
 }
 
-impl Parser for CommentParser {
-    async fn process(&self, ctx: &ParserCtx, post_path: &str) -> FacebedResult<ParsedPost> {
-        let comment_id = comment_id_in(post_path)
-            .ok_or_else(|| FacebedError::parse("comment path without comment_id"))?;
-        let mut page = ctx.fetcher.fetch(post_path).await?;
-        let parent = parse_fetched_post(ctx, post_path, &page).ok();
-        let blocks = page.take_json_blocks();
-        let Some(node) = find_comment_node(&blocks, &comment_id) else {
-            // Deep replies / stale ids aren't server-rendered. NoData (not
-            // Parse) so routes falls back to the plain post embed. (ccn)
-            return Err(FacebedError::no_data(format!(
-                "comment {comment_id} not in server-rendered HTML (ccn)"
-            )));
-        };
-        if let Some(author_id) = node.pointer("/author/id").and_then(|v| v.as_str()) {
-            if ctx.is_banned(author_id) {
-                return Ok(banned_post(&ensure_absolute(post_path)));
-            }
+pub(crate) async fn process(ctx: &ParserCtx, post_path: &str) -> FacebedResult<ParsedPost> {
+    let comment_id = comment_id_in(post_path)
+        .ok_or_else(|| FacebedError::parse("comment path without comment_id"))?;
+    let mut page = ctx.fetcher.fetch(post_path).await?;
+    let parent = parse_fetched_post(ctx, post_path, &page).ok();
+    let blocks = page.take_json_blocks();
+    let Some(node) = find_comment_node(&blocks, &comment_id) else {
+        // Deep replies / stale ids aren't server-rendered. NoData (not
+        // Parse) so routes falls back to the plain post embed. (ccn)
+        return Err(FacebedError::no_data(format!(
+            "comment {comment_id} not in server-rendered HTML (ccn)"
+        )));
+    };
+    if let Some(author_id) = node.get("author").and_then(author_id_in_node) {
+        if ctx.is_banned(&author_id) {
+            return Ok(banned_post(&ensure_absolute(post_path)));
         }
-        parsed_post_from_comment(node, post_path, parent.as_ref()).map_err(|e| match e {
-            FacebedError::Parse { message, .. } => {
-                FacebedError::parse_with(message, page.html.clone(), page.url.clone())
-            }
-            other => other,
-        })
     }
+    parsed_post_from_comment(node, post_path, parent.as_ref()).map_err(|e| match e {
+        FacebedError::Parse { message, .. } => {
+            FacebedError::parse_with(message, page.html.clone(), page.url.clone())
+        }
+        other => other,
+    })
 }
 
 #[cfg(test)]

@@ -20,12 +20,6 @@ pub enum FacebedError {
     #[error("http: {0}")]
     Http(#[from] reqwest::Error),
 
-    #[error("json: {0}")]
-    Json(#[from] serde_json::Error),
-
-    #[error("other: {0}")]
-    Other(#[from] anyhow::Error),
-
     #[error("rate limited")]
     RateLimited { retry_after: Option<u64> },
 
@@ -69,8 +63,7 @@ impl FacebedError {
             | Self::RateLimited { .. }
             | Self::Checkpointed => "C",
             Self::Parse { .. } => "P",
-            Self::Http(_) | Self::Json(_) => "U",
-            Self::Other(_) => "X",
+            Self::Http(_) => "U",
         }
     }
 }

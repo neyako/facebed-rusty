@@ -18,8 +18,8 @@ opt-level = 3
 
 [dependencies]
 arc-swap = "1"
-axum = { version = "0.7", default-features = false, features = ["http1", "tokio", "matched-path", "query"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "sync", "time", "fs"] }
+axum = { version = "0.7", default-features = false, features = ["http1", "tokio", "query"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "sync", "time"] }
 tower-http = { version = "0.6", features = ["trace"] }
 
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "http2", "multipart", "json"] }
@@ -38,7 +38,7 @@ html-escape = "0.2"
 percent-encoding = "2"
 anyhow = "1"
 thiserror = "1"
-chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

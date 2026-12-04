@@ -171,29 +171,8 @@ fn is_photocom(path: &str) -> bool {
 /// Drop comment_id/reply_comment_id so a failed comment lookup can re-dispatch
 /// as the plain post/video it hangs off.
 pub(super) fn strip_comment_id(path: &str) -> String {
-    let Ok(url) = Url::parse(&url_clean::ensure_absolute(path)) else {
-        return path.to_owned();
-    };
-    let kept: Vec<(String, String)> = url
-        .query_pairs()
-        .filter(|(k, _)| k != "comment_id" && k != "reply_comment_id")
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-    let mut out = url.path().trim_start_matches('/').to_owned();
-    if !kept.is_empty() {
-        let mut tmp = Url::parse("https://www.facebook.com").unwrap();
-        {
-            let mut qp = tmp.query_pairs_mut();
-            for (k, v) in &kept {
-                qp.append_pair(k, v);
-            }
-        }
-        if let Some(q) = tmp.query() {
-            out.push('?');
-            out.push_str(q);
-        }
-    }
-    out
+    url_clean::filter_query(path, |k| k != "comment_id" && k != "reply_comment_id")
+        .unwrap_or_else(|| path.to_owned())
 }
 
 fn group_multi_permalink_path(s: &str) -> Option<String> {

@@ -1,77 +1,16 @@
 use crate::error::{FacebedError, FacebedResult};
-use crate::fetch::{get_json_blocks, EarlyFetch, FetchedPage};
+use crate::fetch::{get_json_blocks, FetchedPage};
 use crate::jq;
 use crate::parsers::util::{
-    author_avatar_in_node, author_handle_in_node, author_id_in_node, contains_bytes, human_format,
-    top_reactions_from_feedback, val_str_at, JsonBlockScanner,
+    author_avatar_in_node, author_handle_in_node, author_id_in_node, human_format,
+    top_reactions_from_feedback, val_str_at,
 };
-use crate::parsers::{single_photo, ParsedPost, Parser, ParserCtx};
+use crate::parsers::{single_photo, ParsedPost, ParserCtx};
 use serde_json::Value;
 
-pub struct PhotocomParser;
-
-impl Parser for PhotocomParser {
-    async fn process(&self, ctx: &ParserCtx, post_path: &str) -> FacebedResult<ParsedPost> {
-        let mut early = EarlyPhotocom::new(post_path);
-        match ctx
-            .fetcher
-            .fetch_until_with(post_path, None, |bytes| early.try_complete(bytes))
-            .await?
-        {
-            EarlyFetch::Early(post) => Ok(post),
-            EarlyFetch::Full(page) => parse_page(post_path, &page),
-        }
-    }
-}
-
-/// Zero-refetch early stop for `?type=3` image-in-comment pages. Never stops
-/// early on the single-photo fallback, because an `attached_comment` block may
-/// arrive later; plain album photos read to EOF and fall back as before.
-struct EarlyPhotocom<'a> {
-    post_path: &'a str,
-    scanner: JsonBlockScanner,
-    has_content: bool,
-    has_reactions: bool,
-    tries_left: u8,
-}
-
-impl<'a> EarlyPhotocom<'a> {
-    const MAX_TRIES: u8 = 4;
-
-    fn new(post_path: &'a str) -> Self {
-        Self {
-            post_path,
-            scanner: JsonBlockScanner::default(),
-            has_content: false,
-            has_reactions: false,
-            tries_left: Self::MAX_TRIES,
-        }
-    }
-
-    fn try_complete(&mut self, prefix: &[u8]) -> Option<ParsedPost> {
-        let mut saw_relevant = false;
-        self.scanner.drain_completed_blocks(prefix, |block| {
-            if !contains_bytes(block, b"attached_comment") {
-                return;
-            }
-            if contains_bytes(block, b"unified_reactors") {
-                self.has_reactions = true;
-            } else {
-                self.has_content = true;
-            }
-            saw_relevant = true;
-        });
-        if !saw_relevant || !self.has_content || !self.has_reactions || self.tries_left == 0 {
-            return None;
-        }
-        self.tries_left -= 1;
-        let html = String::from_utf8_lossy(prefix).into_owned();
-        let url = crate::url_clean::ensure_absolute(self.post_path);
-        FetchedPage::from_html(url, html, self.post_path, true, false)
-            .and_then(|page| parse_photocom_only(&page))
-            .ok()
-            .flatten()
-    }
+pub(crate) async fn process(ctx: &ParserCtx, post_path: &str) -> FacebedResult<ParsedPost> {
+    let page = ctx.fetcher.fetch(post_path).await?;
+    parse_page(post_path, &page)
 }
 
 pub(crate) fn parse_page(post_path: &str, page: &FetchedPage) -> FacebedResult<ParsedPost> {
@@ -112,21 +51,27 @@ fn parse_photocom_only(page: &FetchedPage) -> FacebedResult<Option<ParsedPost>> 
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
 
-    let (image, url) = get_attached_image_and_url(&blocks).ok_or_else(|| {
-        FacebedError::parse_with(
-            "Cannot process photocom (iau)",
-            page.html.clone(),
-            page.url.clone(),
-        )
-    })?;
-    let reactions_count = get_reaction_count(&blocks).ok_or_else(|| {
+    let reactions_block = blocks
+        .iter()
+        .find(|bloc| jq::has(bloc, &["attached_comment", "unified_reactors"]));
+    let (image, url) = reactions_block
+        .and_then(attached_image_and_url)
+        .ok_or_else(|| {
+            FacebedError::parse_with(
+                "Cannot process photocom (iau)",
+                page.html.clone(),
+                page.url.clone(),
+            )
+        })?;
+    let reactions_count = reactions_block.and_then(reaction_count).ok_or_else(|| {
         FacebedError::parse_with(
             "Cannot process photocom (rc)",
             page.html.clone(),
             page.url.clone(),
         )
     })?;
-    let top_reaction_ids = get_reaction_feedback(&blocks)
+    let top_reaction_ids = reactions_block
+        .and_then(reaction_feedback)
         .map(top_reactions_from_feedback)
         .unwrap_or_default();
 
@@ -165,41 +110,26 @@ fn get_content_node(blocks: &[Value]) -> Option<Value> {
     })
 }
 
-fn get_reaction_count(blocks: &[Value]) -> Option<i64> {
-    for bloc in blocks {
-        if jq::has(bloc, &["attached_comment", "unified_reactors"]) {
-            return jq::first(bloc, "unified_reactors")?.get("count")?.as_i64();
-        }
-    }
-    None
+fn reaction_count(bloc: &Value) -> Option<i64> {
+    jq::first(bloc, "unified_reactors")?.get("count")?.as_i64()
 }
 
-fn get_reaction_feedback(blocks: &[Value]) -> Option<&Value> {
-    blocks.iter().find_map(|bloc| {
-        if !jq::has(bloc, &["attached_comment", "unified_reactors"]) {
-            return None;
-        }
-        jq::first(bloc, "currMedia")
-            .and_then(|media| media.get("attached_comment"))
-            .and_then(|comment| comment.get("feedback"))
-    })
+fn reaction_feedback(bloc: &Value) -> Option<&Value> {
+    jq::first(bloc, "currMedia")
+        .and_then(|media| media.get("attached_comment"))
+        .and_then(|comment| comment.get("feedback"))
 }
 
-fn get_attached_image_and_url(blocks: &[Value]) -> Option<(String, String)> {
-    for bloc in blocks {
-        if jq::has(bloc, &["attached_comment", "unified_reactors"]) {
-            let cur = jq::first(bloc, "currMedia")?;
-            let image = val_str_at(cur.get("image")?, "uri")?.to_owned();
-            let url = val_str_at(cur.get("attached_comment")?.get("feedback")?, "url")?.to_owned();
-            return Some((image, url));
-        }
-    }
-    None
+fn attached_image_and_url(bloc: &Value) -> Option<(String, String)> {
+    let cur = jq::first(bloc, "currMedia")?;
+    let image = val_str_at(cur.get("image")?, "uri")?.to_owned();
+    let url = val_str_at(cur.get("attached_comment")?.get("feedback")?, "url")?.to_owned();
+    Some((image, url))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{get_attached_image_and_url, get_content_node, get_reaction_count};
+    use super::{attached_image_and_url, get_content_node, reaction_count};
     use crate::parsers::util::{author_avatar_in_node, author_id_in_node};
     use serde_json::json;
 
@@ -224,7 +154,7 @@ mod tests {
             }),
         ];
 
-        assert_eq!(get_reaction_count(&blocks), Some(5));
+        assert_eq!(reaction_count(&blocks[1]), Some(5));
         let content = get_content_node(&blocks).unwrap();
         let owner = content.pointer("/data/owner").unwrap();
         assert_eq!(author_id_in_node(owner).as_deref(), Some("55"));
@@ -233,7 +163,7 @@ mod tests {
             Some("https://img.example/comment-owner.jpg")
         );
         assert_eq!(
-            get_attached_image_and_url(&blocks),
+            attached_image_and_url(&blocks[1]),
             Some((
                 "https://img.example/comment.jpg".to_string(),
                 "https://www.facebook.com/c".to_string()
@@ -248,36 +178,5 @@ mod tests {
             "result": {"data": {"attached_comment": null, "owner": {"name": "Page"}}}
         })];
         assert!(get_content_node(&blocks).is_none());
-    }
-
-    #[test]
-    fn early_photocom_stops_on_attached_comment_and_never_on_album_fallback() {
-        let path = "photo.php?fbid=1&set=a.2&type=3";
-        // Plain album photo has no attached_comment -> EarlyPhotocom must not stop early.
-        let album_html = include_str!("fixtures/album_photo.html");
-        let mut album_early = super::EarlyPhotocom::new(path);
-        assert!(album_early.try_complete(album_html.as_bytes()).is_none());
-
-        // Real photocom stops before trailing blocks and matches full parse.
-        let b1 = r#"<script type="application/json" data-content-len="200" data-sjs>{"attached_comment":{},"result":{"data":{"attached_comment":{"preferred_body":{"text":"nice"}},"created_time":1750000000,"owner":{"id":"55","name":"Commenter"}}}}</script>"#;
-        let b2 = r#"<script type="application/json" data-content-len="210" data-sjs>{"attached_comment":{},"unified_reactors":{"count":5},"currMedia":{"image":{"uri":"https://img.example/c.jpg"},"attached_comment":{"feedback":{"url":"https://www.facebook.com/c"}}}}</script>"#;
-        let trailing = r#"<script type="application/json" data-content-len="50" data-sjs>{"extra":true}</script>"#;
-        let html = format!("<html><head></head><body>\n{b1}\n{b2}\n{trailing}\n</body></html>");
-        let full = super::parse_page(
-            path,
-            &crate::parsers::fixtures::page(html.clone(), path).unwrap(),
-        )
-        .unwrap();
-
-        let mut early = super::EarlyPhotocom::new(path);
-        let (stopped_at, early_post) = (1..=html.len())
-            .find_map(|len| {
-                early
-                    .try_complete(&html.as_bytes()[..len])
-                    .map(|post| (len, post))
-            })
-            .expect("photocom must stop before trailing blocks");
-        assert!(stopped_at < html.len() - trailing.len());
-        assert_eq!(format!("{early_post:?}"), format!("{full:?}"));
     }
 }

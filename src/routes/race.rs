@@ -49,7 +49,7 @@ pub(super) async fn scrape_with_accounts_raw(
     kind: ParserKind,
 ) -> Result<(ParsedPost, Option<String>, Option<usize>), FacebedError> {
     let key = scope_key(path);
-    let order = account_order(&state.ctx.cookies.load(), key.as_deref());
+    let order = account_order(&state.ctx.fetcher.cookies().load(), key.as_deref());
     let ((post, lookup_author_id), winner) =
         race_identities(state, path, kind, key, order, |identity| {
             let state = state.clone();
@@ -103,7 +103,8 @@ where
     let label = |identity: Option<usize>| match identity {
         Some(i) => state
             .ctx
-            .cookies
+            .fetcher
+            .cookies()
             .load()
             .label_at(i)
             .unwrap_or("")
@@ -138,7 +139,7 @@ where
     let mut penalized: Vec<usize> = Vec::new();
 
     loop {
-        let cooled = |i: usize| state.ctx.cookies.load().in_cooldown(i);
+        let cooled = |i: usize| state.ctx.fetcher.cookies().load().in_cooldown(i);
         let hedge = match queue.front() {
             Some(Some(i)) if cooled(*i) => None,
             Some(next) => Some((*next, false)),
@@ -166,7 +167,7 @@ where
                 match result {
                     Ok(post) => {
                         if let Some(winner) = identity {
-                            let jar = state.ctx.cookies.load();
+                            let jar = state.ctx.fetcher.cookies().load();
                             jar.mark_ok(winner);
                             if let Some(k) = key {
                                 jar.set_affinity(k, winner);
@@ -281,7 +282,6 @@ fn is_retryable(e: &FacebedError) -> bool {
         | FacebedError::RateLimited { .. }
         | FacebedError::Checkpointed => true,
         FacebedError::Http(err) => err.is_timeout() || err.is_connect() || err.is_decode(),
-        _ => false,
     }
 }
 
@@ -296,18 +296,18 @@ fn is_account_level(e: &FacebedError) -> bool {
 
 /// Apply cooldown and alerting appropriate to a failed attempt's cause.
 fn penalize_account(state: &AppState, account_index: usize, e: &FacebedError) {
-    let jar = state.ctx.cookies.load();
+    let jar = state.ctx.fetcher.cookies().load();
     match e {
         FacebedError::RateLimited { retry_after } => {
             jar.mark_rate_limited(account_index, *retry_after);
         }
         FacebedError::Checkpointed => {
             let count = jar.mark_checkpointed(account_index);
-            maybe_notify_bad_account(state, account_index, count, e);
+            maybe_notify_bad_account(state, &jar, account_index, count, e);
         }
         _ => {
             let count = jar.mark_failed(account_index);
-            maybe_notify_bad_account(state, account_index, count, e);
+            maybe_notify_bad_account(state, &jar, account_index, count, e);
         }
     }
 }
@@ -315,24 +315,24 @@ fn penalize_account(state: &AppState, account_index: usize, e: &FacebedError) {
 /// Fire a Discord webhook when an account has failed [`NOTIFY_FAILURE_THRESHOLD`]
 /// times in a row. Resets the counter afterwards so the next bad streak
 /// re-alerts instead of spamming on every subsequent failure.
-fn maybe_notify_bad_account(state: &AppState, account_index: usize, count: u64, e: &FacebedError) {
+fn maybe_notify_bad_account(
+    state: &AppState,
+    jar: &crate::cookies::CookieJar,
+    account_index: usize,
+    count: u64,
+    e: &FacebedError,
+) {
     if count != NOTIFY_FAILURE_THRESHOLD {
         return;
     }
-    let label = state
-        .ctx
-        .cookies
-        .load()
-        .label_at(account_index)
-        .unwrap_or("?")
-        .to_owned();
+    let label = jar.label_at(account_index).unwrap_or("?");
     let msg = format!(
         "@everyone account `{label}` failed {count}× in a row — cookie likely expired or checkpointed. \
          Please re-export and update `cookies-{label}.json`. Last error: `{e}`"
     );
     warn!(account = %label, count, "notifying admin about bad account");
     state.notifier.warn(msg, None);
-    state.ctx.cookies.load().reset_failure_count(account_index);
+    jar.reset_failure_count(account_index);
 }
 
 #[cfg(test)]
@@ -361,7 +361,8 @@ mod tests {
         std::fs::write(&path, r#"[{"name":"c_user","value":"1"}]"#).unwrap();
         state
             .ctx
-            .cookies
+            .fetcher
+            .cookies()
             .store(Arc::new(crate::cookies::CookieJar::load(&path).unwrap()));
         let calls = Arc::new(AtomicUsize::new(0));
         let attempt = |identity: Option<usize>| {
@@ -387,7 +388,7 @@ mod tests {
             attempt,
         )
         .await;
-        assert!(!state.ctx.cookies.load().in_cooldown(0));
+        assert!(!state.ctx.fetcher.cookies().load().in_cooldown(0));
         (result, started.elapsed(), calls.load(Ordering::SeqCst))
     }
 
@@ -440,7 +441,7 @@ mod tests {
         std::fs::write(&path, r#"[{"name":"c_user","value":"1"}]"#).unwrap();
         let jar = crate::cookies::CookieJar::load(&path).unwrap();
         jar.mark_failed(0);
-        state.ctx.cookies.store(Arc::new(jar));
+        state.ctx.fetcher.cookies().store(Arc::new(jar));
         assert_eq!(
             identities_tried(&state, vec![Some(0)]).await,
             vec![Some(0), None]
