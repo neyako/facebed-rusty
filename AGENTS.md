@@ -189,7 +189,7 @@ search by key.
 - `LoginWall` → code **C** — FB ignored the cookie. Counts against the account (see below).
 - `RateLimited`, `Checkpointed` → code **C**, and cool the account down.
 - `Parse { html, url }` → code **P** — parser bug. Build it with `parse_with` so the page
-  HTML rides along; `routes::error_response` posts it to the webhook for offline triage.
+  HTML rides along; `routes::error_embed_body` posts it to the webhook for offline triage.
 - `Http` → code **U**.
 - The timeout embed (`format_timeout_embed`) shows **T**; it is not a `FacebedError`.
 

@@ -1,11 +1,13 @@
 //! Mastodon-style Activity endpoints Discord reads after discovering
 //! `<link rel="alternate" type="application/activity+json">`.
 
-use super::dispatch::ParserKind;
+use super::dispatch::{is_share_path, ParserKind};
 use super::race::scrape_with_accounts;
 use super::{
     json_response, json_status_response, request_origin, AppState, DISCORD_RESPONSE_BUDGET,
 };
+use crate::error::FacebedError;
+use crate::fetch::resolve_share_link;
 use crate::parsers::ParsedPost;
 use crate::url_clean;
 use axum::extract::State;
@@ -77,20 +79,22 @@ async fn activity_post_for_id(state: &AppState, id: &str) -> Result<ParsedPost, 
     Err(status)
 }
 
-/// Coalesced cold-cache scrape for an Activity status ID. Normal Discord flow
-/// hits the `embed_cache.activity` entry populated by `start_embed_scrape`;
-/// this covers cache expiry or direct requests.
+/// Coalesced Activity lookup and cold-cache scrape for an Activity status ID.
+/// Normal Discord flow hits the `embed_cache.activity` entry populated by
+/// `start_embed_scrape`; this also covers cache expiry (including reels whose
+/// `shareable_url` is a `/share/r/` link) or direct requests.
 fn start_activity(
     state: &AppState,
     id: &str,
 ) -> Result<tokio::sync::watch::Receiver<StatusCode>, StatusCode> {
-    let (path, kind) = activity_path(id)?;
+    let decoded_path = crate::activity::decode_status_path(id).ok_or(StatusCode::BAD_REQUEST)?;
     let mut pending = state
         .pending_activity
         .lock()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    // Check under the pending lock so a completing scrape cannot slip between
-    // the cache lookup and registering its replacement.
+    // Check under the pending lock before routing so any cached `post.url`
+    // (including a reel's `/share/r/` `shareable_url`) is served directly and
+    // a completing scrape cannot slip between lookup and registration.
     if let Ok(mut cache) = state.embed_cache.lock() {
         if cache.get_activity(id, Instant::now()).is_some() {
             let (_, completion) = tokio::sync::watch::channel(StatusCode::OK);
@@ -100,6 +104,11 @@ fn start_activity(
     if let Some(completion) = pending.get(id) {
         return Ok(completion.clone());
     }
+    let direct_target = if is_share_path(&decoded_path) {
+        None
+    } else {
+        Some(route_activity_path(&decoded_path)?)
+    };
     let permit = state
         .fetch_limit
         .clone()
@@ -115,21 +124,25 @@ fn start_activity(
         let started = Instant::now();
         let result = tokio::time::timeout(
             DISCORD_RESPONSE_BUDGET,
-            crate::fetch::RESPONSE_DEADLINE.scope(
-                started + DISCORD_RESPONSE_BUDGET,
-                scrape_with_accounts(&state, &path, kind),
-            ),
+            crate::fetch::RESPONSE_DEADLINE.scope(started + DISCORD_RESPONSE_BUDGET, async {
+                let (routed_path, kind) = match direct_target {
+                    Some(target) => target,
+                    None => resolve_share_activity_target(&state, &decoded_path).await?,
+                };
+                let post = scrape_with_accounts(&state, &routed_path, kind).await?;
+                Ok::<_, FacebedError>((routed_path, post))
+            }),
         )
         .await;
         let status = match result {
-            Ok(Ok(post)) => {
+            Ok(Ok((routed_path, post))) => {
                 if let Ok(mut cache) = state.embed_cache.lock() {
                     let now = Instant::now();
                     if let Some(canonical_id) = crate::activity::status_id(&post.url) {
                         cache.insert_activity(&canonical_id, post.clone(), now);
                     }
                     if let Some(routed_id) =
-                        crate::activity::status_id(&url_clean::ensure_absolute(&path))
+                        crate::activity::status_id(&url_clean::ensure_absolute(&routed_path))
                     {
                         cache.insert_activity(&routed_id, post.clone(), now);
                     }
@@ -139,22 +152,53 @@ fn start_activity(
             }
             Ok(Err(_)) => StatusCode::NOT_FOUND,
             Err(_) => {
-                warn!(path = %path, budget_ms = DISCORD_RESPONSE_BUDGET.as_millis(), "activity scrape exceeded Discord response budget");
+                warn!(path = %decoded_path, budget_ms = DISCORD_RESPONSE_BUDGET.as_millis(), "activity scrape exceeded Discord response budget");
                 StatusCode::SERVICE_UNAVAILABLE
             }
         };
-        debug!(path = %path, elapsed_ms = started.elapsed().as_millis(), %status, "activity scrape finished");
+        debug!(path = %decoded_path, elapsed_ms = started.elapsed().as_millis(), %status, "activity scrape finished");
         let _ = finished.send(status);
     });
     Ok(completion)
 }
 
-fn activity_path(id: &str) -> Result<(String, ParserKind), StatusCode> {
-    let path = crate::activity::decode_status_path(id).ok_or(StatusCode::BAD_REQUEST)?;
-    match super::dispatch::route(&path) {
+async fn resolve_share_activity_target(
+    state: &AppState,
+    path: &str,
+) -> Result<(String, ParserKind), FacebedError> {
+    let share_path = url_clean::clean_path(path);
+    let cached = state
+        .embed_cache
+        .lock()
+        .ok()
+        .and_then(|mut cache| cache.get_share(&share_path, Instant::now()));
+    let resolved = match cached {
+        Some(resolved) => resolved,
+        None => {
+            let resolved = resolve_share_link(&state.ctx.fetcher, path)
+                .await?
+                .ok_or_else(|| FacebedError::no_data("share did not resolve"))?;
+            if let Ok(mut cache) = state.embed_cache.lock() {
+                cache.insert_share(share_path, resolved.clone(), Instant::now());
+            }
+            resolved
+        }
+    };
+    let cleaned = url_clean::clean_path(&resolved);
+    route_activity_path(&cleaned).map_err(|_| FacebedError::no_data("unsupported share target"))
+}
+
+fn route_activity_path(path: &str) -> Result<(String, ParserKind), StatusCode> {
+    match super::dispatch::route(path) {
         (path, Some(kind)) => Ok((path, kind)),
         (_, None) => Err(StatusCode::NOT_FOUND),
     }
+}
+
+#[cfg(test)]
+fn activity_path(id: &str) -> Result<(String, ParserKind), StatusCode> {
+    let path = crate::activity::decode_status_path(id).ok_or(StatusCode::BAD_REQUEST)?;
+    route_activity_path(&path)
 }
 
 #[cfg(test)]
@@ -438,6 +482,42 @@ mod tests {
             activity_path(&id),
             Ok((path, ParserKind::Reels)) if path == "reel/1013234327723021?x=1"
         ));
+    }
+
+    #[tokio::test]
+    async fn activity_serves_cached_shareable_url_and_coalesces_cold_share_id() {
+        let state = test_state();
+        let mut post = activity_post();
+        post.url = "https://www.facebook.com/share/r/123456/".into();
+        let id = crate::activity::status_id(&post.url).unwrap();
+        let expected = crate::activity::status_json(&id, &post, "");
+        state
+            .embed_cache
+            .lock()
+            .unwrap()
+            .insert_activity(&id, post, Instant::now());
+
+        // Warm hit on a reel whose shareable_url is a `/share/r/` link.
+        let response = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/statuses/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&body[..], expected.as_bytes());
+
+        // Cold share status ID starts and coalesces a scrape instead of 404.
+        state.fetch_limit.add_permits(1);
+        let cold_id =
+            crate::activity::status_id("https://www.facebook.com/share/r/cold999/").unwrap();
+        let first = super::start_activity(&state, &cold_id).expect("cold share activity scrape");
+        let second = super::start_activity(&state, &cold_id).expect("coalesced share scrape");
+        assert!(first.same_channel(&second));
     }
 
     #[test]

@@ -81,7 +81,12 @@ fn parse_compact_number(value: &str, allow_plain_float: bool) -> Option<f64> {
         }
         _ => return None,
     };
-    let count = digits.parse::<f64>().ok()? * multiplier;
+    let parsed = if allow_plain_float {
+        digits.replace(',', ".").parse::<f64>().ok()?
+    } else {
+        digits.parse::<f64>().ok()?
+    };
+    let count = parsed * multiplier;
     count.is_finite().then_some(count)
 }
 
@@ -746,6 +751,19 @@ mod tests {
         assert_eq!(human_format(&json!("1,2K")), "1,2K");
         assert_eq!(human_format(&json!("1,25K")), "1,25K");
         assert_eq!(human_format(&json!("2,5M")), "2,5M");
+    }
+
+    #[test]
+    fn top_reactions_ranks_comma_decimal_compact_counts_accurately() {
+        let feedback = json!({"top_reactions": {"edges": [
+            {"node": {"id": "like"}, "i18n_reaction_count": "2,5K"},
+            {"node": {"id": "love"}, "i18n_reaction_count": "1,2K"},
+            {"node": {"id": "haha"}, "i18n_reaction_count": "1.8K"}
+        ]}});
+        assert_eq!(
+            top_reactions_from_feedback(&feedback),
+            vec![ReactionKind::Like, ReactionKind::Haha]
+        );
     }
 
     #[test]

@@ -326,20 +326,15 @@ async fn catch_all(
             Err(()) => return busy_response(),
         };
         if let Some(rx) = rx.as_mut() {
-            if rx.borrow().is_none() {
+            let outcome = if rx.borrow().is_none() {
                 let remaining = DISCORD_RESPONSE_BUDGET.saturating_sub(started.elapsed());
-                if tokio::time::timeout(remaining, rx.changed()).await.is_err()
-                    || rx.borrow().is_none()
-                {
-                    return no_store_html_response(format_timeout_embed(
-                        &url_clean::ensure_absolute(&working),
-                    ));
+                if tokio::time::timeout(remaining, rx.changed()).await.is_err() {
+                    PendingShare::Timeout
+                } else {
+                    rx.borrow().clone().unwrap_or(PendingShare::Timeout)
                 }
-            }
-            let Some(outcome) = rx.borrow().clone() else {
-                return no_store_html_response(format_timeout_embed(&url_clean::ensure_absolute(
-                    &working,
-                )));
+            } else {
+                rx.borrow().clone().unwrap_or(PendingShare::Timeout)
             };
             match outcome {
                 PendingShare::Resolved(resolved) => working = resolved,
@@ -475,12 +470,16 @@ fn start_share_resolve(state: &AppState, share_path: &str, working: &str) -> Res
     let working = working.to_owned();
     tokio::spawn(async move {
         let _guard = PendingGuard::new(state.pending_shares.clone(), share_path.clone());
-        let outcome = match tokio::time::timeout(
+        let result = tokio::time::timeout(
             DISCORD_RESPONSE_BUDGET,
             resolve_share_link(&state.ctx.fetcher, &working),
         )
-        .await
-        {
+        .await;
+        // Release the permit before publishing to the cache or waking callers
+        // so neither a fresh cache-hit caller nor a woken waiter can hit a
+        // transient 503 when acquiring its permit for `start_embed_scrape`.
+        drop(permit);
+        let outcome = match result {
             Err(_) => {
                 warn!(
                     path = %working,
@@ -498,9 +497,6 @@ fn start_share_resolve(state: &AppState, share_path: &str, working: &str) -> Res
             Ok(Ok(None)) => PendingShare::NotFound,
             Ok(Err(e)) => PendingShare::Error(error_embed_body(&state, &working, e)),
         };
-        // Release the permit before waking callers so they can immediately
-        // acquire one for `start_embed_scrape` without transient 503s.
-        drop(permit);
         drop(_guard);
         let _ = tx.send(Some(outcome));
     });
