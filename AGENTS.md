@@ -253,7 +253,7 @@ of this group" is per-scope, which affinity already handles. Affinity keys are
 - Don't add a heavy web framework (rocket, actix). Stick with axum.
 - Don't refactor parsers into a single base struct — each FB URL type has a genuinely different
   JSON shape, the per-file duplication is intentional.
-- Don't change error code letters `C/P/U/X/T` — user-visible in embed titles, used to triage from
+- Don't change error code letters `C/P/U/T` — user-visible in embed titles, used to triage from
   screenshots.
 - Don't drop the crawler-UA check — humans must get redirected, not the embed.
 

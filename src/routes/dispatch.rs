@@ -36,12 +36,12 @@ static RE_REEL_TWO_SEGMENTS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/?reel/[0-9]+/[0-9]+/?$").unwrap());
 // Only match bare `videos/<id>` (no Page prefix). Page-scoped video posts like
 // `<page>/videos/<slug>/<id>` are real video viewer pages — not reels — and
-// FB serves them with a watch-style JSON shape that the JsonPost root walker
-// can't handle. Routed below to VideoWatchParser via [`RE_PAGE_VIDEO`].
+// FB serves them with a watch-style JSON shape that `json_post`'s root walker
+// can't handle. Routed below to `video_watch` via [`RE_PAGE_VIDEO`].
 static RE_VIDEOS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/?videos/(?:[^/]+/)?(\d+)").unwrap());
 // `<page>/videos/<slug?>/<id>/` — FB Page video post viewer. Same JSON shape
-// as /watch?v=<id>, so route to VideoWatchParser.
+// as /watch?v=<id>, so route to `video_watch`.
 static RE_PAGE_VIDEO: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/?[a-zA-Z0-9\-._]+/videos/(?:[^/]+/)?\d+").unwrap());
 static RE_SLUGGED_PHOTO: LazyLock<Regex> =
@@ -158,7 +158,7 @@ pub(super) fn select_kind(working: &str) -> Option<ParserKind> {
 }
 
 /// `type=3` marks image-in-comment photo links (and, it turns out, plain
-/// album photos; [`PhotocomParser`] falls back to a single-photo embed).
+/// album photos; `photocom` falls back to a single-photo embed).
 fn is_photocom(path: &str) -> bool {
     Url::parse(&url_clean::ensure_absolute(path))
         .map(|url| {

@@ -46,6 +46,14 @@ pub struct PendingEmbed {
 }
 
 #[derive(Clone)]
+pub enum PendingShare {
+    Resolved(String),
+    NotFound,
+    Error(String),
+    Timeout,
+}
+
+#[derive(Clone)]
 pub struct AppState {
     pub ctx: Arc<ParserCtx>,
     pub notifier: Notifier,
@@ -55,6 +63,8 @@ pub struct AppState {
         Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Receiver<StatusCode>>>>,
     pub pending_embeds:
         Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<PendingEmbed>>>>>,
+    pub pending_shares:
+        Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<PendingShare>>>>>,
     pub metrics: Arc<Metrics>,
     pub started_at: Instant,
 }
@@ -307,49 +317,44 @@ async fn catch_all(
     }
     if is_share_path(&working) {
         let share_path = url_clean::clean_path(&working);
-        let cached = state
-            .embed_cache
-            .lock()
-            .ok()
-            .and_then(|mut cache| cache.get_share(&share_path, Instant::now()));
-        if let Some(resolved) = cached {
-            working = resolved;
-        } else {
-            // The same cap covers resolution and scraping. Release this permit
-            // before process acquires its own; never hold two for one request.
-            let _permit = match state.fetch_limit.clone().try_acquire_owned() {
-                Ok(permit) => permit,
-                Err(_) => return busy_response(),
-            };
-            match tokio::time::timeout(
-                DISCORD_RESPONSE_BUDGET,
-                resolve_share_link(&state.ctx.fetcher, &working),
-            )
-            .await
-            {
-                Err(_) => {
-                    warn!(
-                        path = %working,
-                        budget_ms = DISCORD_RESPONSE_BUDGET.as_millis(),
-                        "share resolve exceeded Discord response budget"
-                    );
+        let mut rx = match start_share_resolve(&state, &share_path, &working) {
+            Ok(ShareJoin::Cached(resolved)) => {
+                working = resolved;
+                None
+            }
+            Ok(ShareJoin::Inflight(rx)) => Some(rx),
+            Err(()) => return busy_response(),
+        };
+        if let Some(rx) = rx.as_mut() {
+            if rx.borrow().is_none() {
+                let remaining = DISCORD_RESPONSE_BUDGET.saturating_sub(started.elapsed());
+                if tokio::time::timeout(remaining, rx.changed()).await.is_err()
+                    || rx.borrow().is_none()
+                {
                     return no_store_html_response(format_timeout_embed(
                         &url_clean::ensure_absolute(&working),
                     ));
                 }
-                Ok(Ok(Some(resolved))) => {
-                    working = resolved;
-                    if let Ok(mut cache) = state.embed_cache.lock() {
-                        cache.insert_share(share_path, working.clone(), Instant::now());
-                    }
-                }
-                Ok(Ok(None)) => {
+            }
+            let Some(outcome) = rx.borrow().clone() else {
+                return no_store_html_response(format_timeout_embed(&url_clean::ensure_absolute(
+                    &working,
+                )));
+            };
+            match outcome {
+                PendingShare::Resolved(resolved) => working = resolved,
+                PendingShare::NotFound => {
                     return html_response(format_error_embed(
                         &url_clean::ensure_absolute(&working),
                         "C",
                     ));
                 }
-                Ok(Err(e)) => return error_response(&state, &working, e),
+                PendingShare::Error(body) => return html_response(body),
+                PendingShare::Timeout => {
+                    return no_store_html_response(format_timeout_embed(
+                        &url_clean::ensure_absolute(&working),
+                    ));
+                }
             }
         }
     }
@@ -439,6 +444,68 @@ impl<V> Drop for PendingGuard<V> {
             pending.remove(&self.key);
         }
     }
+}
+
+enum ShareJoin {
+    Cached(String),
+    Inflight(tokio::sync::watch::Receiver<Option<PendingShare>>),
+}
+
+fn start_share_resolve(state: &AppState, share_path: &str, working: &str) -> Result<ShareJoin, ()> {
+    let mut pending = state.pending_shares.lock().map_err(|_| ())?;
+    if let Ok(mut cache) = state.embed_cache.lock() {
+        if let Some(resolved) = cache.get_share(share_path, Instant::now()) {
+            return Ok(ShareJoin::Cached(resolved));
+        }
+    }
+    if let Some(rx) = pending.get(share_path) {
+        return Ok(ShareJoin::Inflight(rx.clone()));
+    }
+    let permit = state
+        .fetch_limit
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ())?;
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    pending.insert(share_path.to_owned(), rx.clone());
+    drop(pending);
+
+    let state = state.clone();
+    let share_path = share_path.to_owned();
+    let working = working.to_owned();
+    tokio::spawn(async move {
+        let _guard = PendingGuard::new(state.pending_shares.clone(), share_path.clone());
+        let outcome = match tokio::time::timeout(
+            DISCORD_RESPONSE_BUDGET,
+            resolve_share_link(&state.ctx.fetcher, &working),
+        )
+        .await
+        {
+            Err(_) => {
+                warn!(
+                    path = %working,
+                    budget_ms = DISCORD_RESPONSE_BUDGET.as_millis(),
+                    "share resolve exceeded Discord response budget"
+                );
+                PendingShare::Timeout
+            }
+            Ok(Ok(Some(resolved))) => {
+                if let Ok(mut cache) = state.embed_cache.lock() {
+                    cache.insert_share(share_path, resolved.clone(), Instant::now());
+                }
+                PendingShare::Resolved(resolved)
+            }
+            Ok(Ok(None)) => PendingShare::NotFound,
+            Ok(Err(e)) => PendingShare::Error(error_embed_body(&state, &working, e)),
+        };
+        // Release the permit before waking callers so they can immediately
+        // acquire one for `start_embed_scrape` without transient 503s.
+        drop(permit);
+        drop(_guard);
+        let _ = tx.send(Some(outcome));
+    });
+
+    Ok(ShareJoin::Inflight(rx))
 }
 
 enum EmbedJoin {
@@ -817,10 +884,6 @@ fn error_embed_body(state: &AppState, path: &str, e: FacebedError) -> String {
     format_error_embed(&url, code)
 }
 
-fn error_response(state: &AppState, path: &str, e: FacebedError) -> Response {
-    html_response(error_embed_body(state, path, e))
-}
-
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::{AppState, Metrics};
@@ -847,6 +910,7 @@ pub(crate) mod test_support {
             fetch_limit: Arc::new(tokio::sync::Semaphore::new(0)),
             pending_activity: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             pending_embeds: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            pending_shares: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             metrics: Arc::new(Metrics::default()),
             started_at: Instant::now(),
         }
@@ -1153,6 +1217,24 @@ mod tests {
         }));
         assert!(result.is_err());
         assert!(!map.lock().unwrap().contains_key("k"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_cold_share_requests_coalesce_to_one_resolution() {
+        let state = test_state();
+        state.fetch_limit.add_permits(1);
+        let first = match start_share_resolve(&state, "share/p/tokenA", "share/p/tokenA/?rdid=1") {
+            Ok(ShareJoin::Inflight(rx)) => rx,
+            _ => panic!("first cold share request must start an in-flight resolution"),
+        };
+        assert_eq!(state.fetch_limit.available_permits(), 0);
+        let second = match start_share_resolve(&state, "share/p/tokenA", "share/p/tokenA/?rdid=2") {
+            Ok(ShareJoin::Inflight(rx)) => rx,
+            _ => panic!("concurrent request for same share token must join in-flight resolution"),
+        };
+        assert!(first.same_channel(&second));
+        assert_eq!(state.pending_shares.lock().unwrap().len(), 1);
+        assert!(start_share_resolve(&state, "share/p/tokenB", "share/p/tokenB").is_err());
     }
 
     #[tokio::test]

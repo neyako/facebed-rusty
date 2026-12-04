@@ -6,8 +6,12 @@ use url::Url;
 
 const MAX_STATUS_BYTES: usize = 2_048;
 
+fn is_eligible_url(post_url: &str) -> bool {
+    post_url.len() <= MAX_STATUS_BYTES && url_clean::is_facebook_page_url(post_url)
+}
+
 pub fn status_id(post_url: &str) -> Option<String> {
-    if post_url.len() > MAX_STATUS_BYTES || !url_clean::is_facebook_page_url(post_url) {
+    if !is_eligible_url(post_url) {
         return None;
     }
 
@@ -41,7 +45,7 @@ pub fn decode_status_path(id: &str) -> Option<String> {
 }
 
 pub fn eligible(post: &crate::parsers::ParsedPost) -> bool {
-    post.url.len() <= MAX_STATUS_BYTES && url_clean::is_facebook_page_url(&post.url)
+    is_eligible_url(&post.url)
 }
 
 fn activity_username(post: &crate::parsers::ParsedPost) -> &str {

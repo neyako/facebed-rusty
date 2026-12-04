@@ -805,25 +805,20 @@ async fn resolve_share_link_body(
         }
     };
 
-    let stripped = facebook_path_from_url(&resolved).unwrap_or_else(|| {
-        resolved
-            .trim_start_matches("https://www.facebook.com/")
-            .trim_start_matches("http://www.facebook.com/")
-            .to_owned()
-    });
+    let stripped = facebook_share_target(resp.url(), &resolved);
     tracing::debug!(
         path = %path,
         account = %share_account_label(fetcher, account_index),
         status = %status,
         final_url = %final_url,
-        resolved = %stripped,
+        resolved = %stripped.as_deref().unwrap_or(""),
         len = body.len(),
         response_ms,
         read_ms,
         total_ms = started.elapsed().as_millis(),
         "share body resolve done"
     );
-    Ok((!stripped.is_empty()).then_some(stripped))
+    Ok(stripped)
 }
 
 async fn resolve_share_link_head(
@@ -989,6 +984,11 @@ fn attach_share_identity(
     let ua = acc.user_agent.as_deref().unwrap_or(DEFAULT_USER_AGENT);
     req.header("cookie", acc.header_value())
         .header("user-agent", ua)
+}
+
+fn facebook_share_target(base: &Url, resolved: &str) -> Option<String> {
+    let joined = base.join(resolved).ok()?;
+    facebook_path_from_url(joined.as_str())
 }
 
 fn facebook_path_from_url(raw: &str) -> Option<String> {
@@ -1320,10 +1320,10 @@ pub fn get_json_blocks(html: &Html, sort: bool) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::{
-        cookie_probe_blocked_reason, extract_account_name, facebook_path_from_url, find_head_end,
-        head_target_usable, is_group_landing_target, is_login_wall, is_named_handle,
-        is_post_like_share_target, leaves_profile_link, leaves_share_link, profile_handle_from_url,
-        share_resolution_usable,
+        cookie_probe_blocked_reason, extract_account_name, facebook_path_from_url,
+        facebook_share_target, find_head_end, head_target_usable, is_group_landing_target,
+        is_login_wall, is_named_handle, is_post_like_share_target, leaves_profile_link,
+        leaves_share_link, profile_handle_from_url, share_resolution_usable,
     };
     use scraper::Html;
 
@@ -1494,6 +1494,34 @@ mod tests {
     fn facebook_path_from_url_skips_share_urls() {
         assert_eq!(
             facebook_path_from_url("https://www.facebook.com/share/p/abc/"),
+            None
+        );
+    }
+
+    #[test]
+    fn facebook_share_target_rejects_external_urls_and_resolves_relative_canonicals() {
+        let base = url::Url::parse("https://www.facebook.com/share/p/abc/").unwrap();
+        assert_eq!(
+            facebook_share_target(&base, "https://www.facebook.com/groups/1/posts/2"),
+            Some("groups/1/posts/2".into())
+        );
+        assert_eq!(
+            facebook_share_target(&base, "/groups/1/posts/2"),
+            Some("groups/1/posts/2".into())
+        );
+        assert_eq!(
+            facebook_share_target(&base, "https://evil.example/groups/1/posts/2"),
+            None
+        );
+        assert_eq!(
+            facebook_share_target(&base, "//evil.example/groups/1/posts/2"),
+            None
+        );
+        assert_eq!(
+            facebook_share_target(
+                &base,
+                "https://l.facebook.com/l.php?u=https%3A%2F%2Fevil.example"
+            ),
             None
         );
     }

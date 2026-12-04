@@ -69,13 +69,16 @@ fn format_exact_count(value: f64) -> String {
 }
 
 fn parse_compact_number(value: &str, allow_plain_float: bool) -> Option<f64> {
-    let text = value.trim().replace(',', "");
+    let text = value.trim();
     let (digits, multiplier) = match text.chars().last()?.to_ascii_uppercase() {
         'K' => (&text[..text.len() - 1], 1_000.0),
         'M' => (&text[..text.len() - 1], 1_000_000.0),
         'B' => (&text[..text.len() - 1], 1_000_000_000.0),
         'T' => (&text[..text.len() - 1], 1_000_000_000_000.0),
-        _ if allow_plain_float => (text.as_str(), 1.0),
+        _ if allow_plain_float => {
+            let count = text.replace(',', "").parse::<f64>().ok()?;
+            return count.is_finite().then_some(count);
+        }
         _ => return None,
     };
     let count = digits.parse::<f64>().ok()? * multiplier;
@@ -736,6 +739,13 @@ mod tests {
         assert_eq!(human_format(&json!(1_294)), "1.294");
         assert_eq!(human_format(&json!("1.294K")), "1.294");
         assert_eq!(human_format(&json!(1_000_000)), "1M");
+    }
+
+    #[test]
+    fn human_format_does_not_inflate_comma_decimal_compact_counts() {
+        assert_eq!(human_format(&json!("1,2K")), "1,2K");
+        assert_eq!(human_format(&json!("1,25K")), "1,25K");
+        assert_eq!(human_format(&json!("2,5M")), "2,5M");
     }
 
     #[test]

@@ -185,6 +185,7 @@ async fn main() -> anyhow::Result<()> {
         fetch_limit: Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_FETCHES)),
         pending_activity: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         pending_embeds: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        pending_shares: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         metrics: Arc::new(crate::routes::Metrics::default()),
         started_at: std::time::Instant::now(),
     };
