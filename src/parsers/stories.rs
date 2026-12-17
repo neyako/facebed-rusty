@@ -115,6 +115,7 @@ fn parse_page(ctx: &ParserCtx, post_path: &str, page: &FetchedPage) -> FacebedRe
         shares: "null".into(),
         video_links,
         thumbnail,
+        photo_set: None,
     })
 }
 

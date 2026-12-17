@@ -579,7 +579,8 @@ fn start_embed_scrape(state: &AppState, request: PostRequest<'_>) -> Result<Embe
                 .await;
                 if let Ok(mut cache) = state.embed_cache.lock() {
                     let now = Instant::now();
-                    if crate::activity::eligible(&post) {
+                    cache.insert(&cache_key, body.clone(), &post, now);
+                    if activity_origin.is_some() && crate::activity::eligible(&post) {
                         if let Some(id) = crate::activity::status_id(&post.url) {
                             cache.insert_activity(&id, post.clone(), now);
                         }
@@ -589,7 +590,6 @@ fn start_embed_scrape(state: &AppState, request: PostRequest<'_>) -> Result<Embe
                             cache.insert_activity(&routed_id, post, now);
                         }
                     }
-                    cache.insert(&cache_key, body.clone(), now);
                 }
                 debug!(
                     path = %path,
@@ -763,8 +763,8 @@ fn render(post: &ParsedPost, tz: i32, request: PostRequest<'_>) -> String {
     }
 }
 
-/// Resolve an optional author vanity handle and probe video Content-Length
-/// concurrently so the two independent HEAD requests never stack serially.
+/// Resolve an optional author vanity handle, probe video Content-Length and
+/// fetch a cut-short photo grid concurrently so they never stack serially.
 async fn resolve_and_render(
     state: &AppState,
     post: &mut ParsedPost,
@@ -777,6 +777,7 @@ async fn resolve_and_render(
     let needs_video_probe = post.video_links.first().filter(|_| {
         matches!(request.kind, ParserKind::Reels | ParserKind::Watch) || post.image_links.is_empty()
     });
+    let probes_video = needs_video_probe.is_some();
     let remaining = lookup_deadline.saturating_duration_since(Instant::now());
     let allow_video_probe = remaining > DISCORD_RESPONSE_BUDGET - VIDEO_PROBE_SKIP_AFTER;
     let probe_url = needs_video_probe.filter(|_| {
@@ -809,12 +810,22 @@ async fn resolve_and_render(
         }
     };
 
-    let (resolved_handle, size) = tokio::join!(handle_fut, size_fut);
+    let photo_set = post
+        .missing_photo_set()
+        .filter(|_| request.activity_origin.is_some() && crate::activity::eligible(post))
+        .map(str::to_owned);
+    let photos_fut = crate::fetch::RESPONSE_DEADLINE.scope(
+        lookup_deadline,
+        race::missing_photos(state, photo_set.as_deref(), winner),
+    );
+
+    let (resolved_handle, size, photos) = tokio::join!(handle_fut, size_fut, photos_fut);
     if let Some(handle) = resolved_handle {
         post.author_handle = Some(handle);
     }
+    post.add_photos(photos);
 
-    if needs_video_probe.is_none() {
+    if !probes_video {
         return render(post, tz, request);
     }
     let Some(size) = size else {
@@ -930,6 +941,7 @@ pub(crate) mod test_support {
             shares: "null".into(),
             video_links: Vec::new(),
             thumbnail: None,
+            photo_set: None,
         }
     }
 }
@@ -953,14 +965,21 @@ mod tests {
             cache.insert(
                 &format!("https://origin-a.example\n{path}"),
                 "origin-a cached HTML".into(),
+                &activity_post(),
                 Instant::now(),
             );
             cache.insert(
                 &format!("https://origin-b.example\n{path}"),
                 "origin-b cached HTML".into(),
+                &activity_post(),
                 Instant::now(),
             );
-            cache.insert(path, "legacy cached HTML".into(), Instant::now());
+            cache.insert(
+                path,
+                "legacy cached HTML".into(),
+                &activity_post(),
+                Instant::now(),
+            );
         }
         let request = Request::builder()
             .uri(format!("/{path}"))
@@ -1012,6 +1031,7 @@ mod tests {
         state.embed_cache.lock().expect("embed cache").insert(
             normalized,
             "slugged photo cached HTML".into(),
+            &activity_post(),
             Instant::now(),
         );
         let request = Request::builder()
@@ -1248,6 +1268,7 @@ mod tests {
             cache.insert(
                 &format!("https://facebed.example\n{canonical}"),
                 "canonical embed HTML".into(),
+                &activity_post(),
                 now,
             );
         }

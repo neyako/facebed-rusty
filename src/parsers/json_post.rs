@@ -166,6 +166,7 @@ fn parse_page(
             shares,
             video_links: story.video_links,
             thumbnail,
+            photo_set: story.photo_set,
         },
         unresolved_author_id,
     })

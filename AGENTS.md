@@ -26,6 +26,7 @@ src/
   crawler.rs              UA regex: bots get embeds, humans get 301
   embed.rs                OpenGraph HTML output (full / reel / oversized / error / timeout / redirect)
   embed_cache.rs          90s cache of rendered embeds, Activity posts, resolved share links
+                          (15s while a cut-short photo grid still lacks photos)
   ttl_map.rs              TtlMap: the bounded expiring map behind every cache
   markdown.rs             group-post Markdown tokenizer shared by embed.rs and activity.rs
   activity.rs             Mastodon-style Activity JSON Discord reads for rich embeds
@@ -50,6 +51,7 @@ src/
     json_post.rs          default post (groups, /posts, /permalink.php, /story.php)
     single_photo.rs       /photo, /photo.php
     photocom.rs           image-in-comment (?type=3), album-photo fallback
+    photo_set.rs          rest of a cut-short photo grid from /media/set/ (early-stop read)
     reels.rs              /reel/<id>
     video_watch.rs        /watch and <page>/videos/<id>
     stories.rs            24-hour stories /stories/<author_id>/<media_id>
@@ -139,7 +141,11 @@ and cookies (`CookieJar::load_strict`: a malformed file or unreadable directory 
    gives up at ~10s); past it the timeout embed `[T]` is returned.
 8. `routes::render` picks `format_full_post_embed` (image card) or
    `format_reel_post_embed` (video card). Reels/Watch and video-only posts use the
-   video card; mixed posts use the image grid.
+   video card; mixed posts use the image grid. The Activity JSON gallery carries up to
+   10 images (`activity::MAX_GALLERY_MEDIA`, Discord's gallery limit; past five needs
+   `photo_set`, see Parsers); plain OG embeds carry 4 (`embed::MAX_OG_IMAGES`). Past the
+   limit the footer says `contains N+ media`, counting a cut-short grid in full
+   (`ParsedPost::media_count`).
 
 ### Parsers
 
@@ -151,6 +157,13 @@ that tests call directly. Parsing uses `get_json_blocks` + `jq::first/all/has` t
 into FB's JSON blobs.
 
 - **`json_post`** (`parsers/json_post.rs`) — default post. Tries `data.comet_ufi_summary_and_actions_renderer`, then `node_v2.comet_sections`, then `node.comet_sections`, then group hoisted feed. Builds a `Story` (`util::Story::from_json`) which recursively handles `attached_story` for shared posts. Streams via `fetch_until` with `PARTIAL_STREAM_DEADLINE` (4.5s) to cut throttled gated-group shells early.
+  A post page renders at most five photos of a grid (`all_subattachments.count` > nodes);
+  `Story` keeps its `mediaset_token` and `count` as `ParsedPost::photo_set`, and after
+  the race `photo_set::fetch_photos` reads `/media/set/?set=<token>&type=3` until the
+  `album.media.edges` block (~30% of a ~3 MB page, ~0.45s). `add_photos` appends only
+  photos the post lacks: the post page's renditions are larger (2048 vs 960 px).
+  `missing_photo_set` skips grids the page showed only videos of, so a video card
+  never turns into a photo gallery.
 - **`single_photo`** (`single_photo.rs`) — `/photo` URLs. Reads the target-bound `currMedia.image.uri` first, then falls back to the target `currMedia` block's `prefetch_uris_v2` (preserving `-1` profile photos), untargeted `currMedia`, and filtered `prefetch_uris_v2` (skipping static `rsrc.php` icons, avatars, and comment stickers).
 - **`photocom`** (`photocom.rs`) — `?type=3` image-in-comment. Adds `(💬)` suffix to author; plain album photos (`set=a.<album>`) carry no `attached_comment` and fall back to `single_photo::parse_page`.
 - **`reels`** (`reels.rs`) — short-form video. `select_content_node` matches `creation_story` with `short_form_video_context` OR `videoDeliveryResponseFragment` (modern field) OR `videoDeliveryLegacyFields` OR `playable_url`. Owner-with-name found by scanning every block (the rich owner lives in a different block from `creation_story`). Stops reading early (`EarlyReel` via `fetch_until_with`): FB generates the ~3.2 MB page while streaming it, and everything the embed reads lands in the first ~40% (~1.3s) of a ~1.8s read. Once the target's reaction block has streamed, each further block about the reel re-parses the prefix, and the read stops only when `parse_reel` succeeds with reactions, date, thumbnail and avatar all filled; otherwise it reads to the end. Matched the full-page result on 18/18 prod reels (2026-12-03). The earlier byte-marker scanner (removed 2026-08-29) stopped on markers alone and a failed parse cost a second full fetch; this one never refetches.
@@ -167,14 +180,21 @@ Multi-strategy probe, in order:
 
 Adding a new FB schema variant? Add a probe to this function — every parser uses it.
 
-### Video size probe and author-handle lookup (routes/mod.rs::resolve_and_render)
+### Video size probe, author-handle lookup and photo set (routes/mod.rs::resolve_and_render)
 
 `head_content_length` HEADs the video URL (~0.6s) to catch >25 MB files Discord's
 media proxy refuses to inline, running concurrently with the optional `profile.php`
-author-handle lookup after the account race wins. Skipped once the request is older
-than `VIDEO_PROBE_SKIP_AFTER` (6s) — past that the crawler budget matters more than
-the oversize fallback; skipping behaves like a missing Content-Length header
-(render inline, let Discord try).
+author-handle lookup and the cut-short photo-grid fetch after the account race wins.
+The video probe is skipped once the request is older than `VIDEO_PROBE_SKIP_AFTER`
+(6s) — past that the crawler budget matters more than the oversize fallback; skipping
+behaves like a missing Content-Length header (render inline, let Discord try).
+
+`race::missing_photos` runs only for Activity embeds, capped at 2s and the response
+deadline, and skipped with under 1s left. A rate limit or checkpoint on the set page
+cools the winning account down; any failure keeps the post page's photos, cached for
+15s (`PARTIAL_GALLERY_TTL`) so the next request retries. Activity posts are cached
+only from requests that carry an origin, since only those fetch the set. The Activity cold-cache scrape
+(`race::scrape_with_accounts`) runs the handle lookup and photo fetch the same way.
 
 ### Jq helpers (`jq.rs`)
 
