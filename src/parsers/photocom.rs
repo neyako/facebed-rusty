@@ -92,6 +92,7 @@ fn parse_photocom_only(page: &FetchedPage) -> FacebedResult<Option<ParsedPost>> 
         shares: "null".into(),
         video_links: Vec::new(),
         thumbnail: None,
+        photo_set: None,
     }))
 }
 

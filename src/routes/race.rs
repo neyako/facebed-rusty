@@ -5,7 +5,7 @@ use super::{run_parser, AppState, DISCORD_RESPONSE_BUDGET};
 use crate::cookies::NOTIFY_FAILURE_THRESHOLD;
 use crate::error::FacebedError;
 use crate::fetch::ACCOUNT_OVERRIDE;
-use crate::parsers::ParsedPost;
+use crate::parsers::{photo_set, ParsedPost};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
@@ -21,23 +21,63 @@ const ACCOUNT_HEDGE_AFTER: Duration = Duration::from_millis(3000);
 /// most one hedge round instead of piling multi-MB fetches onto one permit.
 const ATTEMPT_MIN_REMAINING: Duration = Duration::from_millis(3000);
 
-/// Scrape one post, racing cookie accounts (see [`race_identities`]), and
-/// resolve its optional author handle using the winning identity.
+/// Scrape one post, racing cookie accounts (see [`race_identities`]), then
+/// resolve its optional author handle and missing photos using the winning
+/// identity.
 pub(super) async fn scrape_with_accounts(
     state: &AppState,
     path: &str,
     kind: ParserKind,
 ) -> Result<ParsedPost, FacebedError> {
     let (mut post, lookup_author_id, winner) = scrape_with_accounts_raw(state, path, kind).await?;
-    if let Some(author_id) = lookup_author_id {
-        if let Some(handle) = ACCOUNT_OVERRIDE
-            .scope(winner, state.ctx.fetcher.resolve_profile_handle(&author_id))
-            .await
-        {
-            post.author_handle = Some(handle);
+    let handle_fut = async {
+        match lookup_author_id {
+            Some(author_id) => {
+                ACCOUNT_OVERRIDE
+                    .scope(winner, state.ctx.fetcher.resolve_profile_handle(&author_id))
+                    .await
+            }
+            None => None,
+        }
+    };
+    let photo_set = post.missing_photo_set().map(str::to_owned);
+    let photos_fut = missing_photos(state, photo_set.as_deref(), winner);
+
+    let (handle, photos) = tokio::join!(handle_fut, photos_fut);
+    if let Some(handle) = handle {
+        post.author_handle = Some(handle);
+    }
+    post.add_photos(photos);
+    Ok(post)
+}
+
+/// Photos the post page left out of a cut-short grid, fetched as the winning
+/// identity. A rate limit or checkpoint there cools the account down like a
+/// failed scrape; the post keeps the photos it has either way.
+pub async fn missing_photos(
+    state: &AppState,
+    token: Option<&str>,
+    winner: Option<usize>,
+) -> Vec<String> {
+    let Some(token) = token else {
+        return Vec::new();
+    };
+    let fetch = ACCOUNT_OVERRIDE.scope(winner, photo_set::fetch_photos(&state.ctx, token));
+    match fetch.await {
+        Ok(photos) => photos,
+        Err(e) => {
+            debug!(%token, error = %e, "photo set fetch failed");
+            if let Some(account) = winner.filter(|_| {
+                matches!(
+                    e,
+                    FacebedError::RateLimited { .. } | FacebedError::Checkpointed
+                )
+            }) {
+                penalize_account(state, account, &e);
+            }
+            Vec::new()
         }
     }
-    Ok(post)
 }
 
 /// Scrape one post without running the optional `profile.php` handle lookup,

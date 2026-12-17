@@ -5,6 +5,7 @@ use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use std::borrow::Cow;
 
 const CREDIT: &str = "facebed on Rust";
+const MAX_OG_IMAGES: usize = 4;
 
 /// Match Python `quote()` — percent-encode the same special chars.
 const UNSAFE: &AsciiSet = &CONTROLS
@@ -245,12 +246,17 @@ fn format_post_embed(
         format_timestamp(post.date, tz_offset)
     };
     let reactions = format_engagement(post);
-    let media_extra = if post.image_links.len() + post.video_links.len() > 4 {
-        "contains 4+ media"
+    let media_limit = if activity_origin.is_some() {
+        crate::activity::MAX_GALLERY_MEDIA
     } else {
-        ""
+        MAX_OG_IMAGES
     };
-    let site_name = [CREDIT, media_extra, &post_date]
+    let media_extra = if post.media_count() > media_limit {
+        format!("contains {media_limit}+ media")
+    } else {
+        String::new()
+    };
+    let site_name = [CREDIT, &media_extra, &post_date]
         .into_iter()
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
@@ -301,7 +307,7 @@ pub fn format_full_post_embed(
     let image_meta = post
         .image_links
         .iter()
-        .take(4)
+        .take(MAX_OG_IMAGES)
         .map(|u| {
             format!(
                 r#"<meta property="og:image" content="{}"/>"#,
@@ -508,6 +514,7 @@ mod tests {
             shares: "null".into(),
             video_links: Vec::new(),
             thumbnail: None,
+            photo_set: None,
         }
     }
 
@@ -691,6 +698,38 @@ mod tests {
         assert!(site_name.find("contains 4+ media").unwrap() < site_name.find("⌚").unwrap());
         assert!(!site_name.contains("❤️ 19"));
         assert!(!site_name.contains("contains 4+ images"));
+    }
+
+    #[test]
+    fn activity_footer_discloses_media_past_the_gallery_limit() {
+        let mut post = sample_post();
+        post.image_links = (0..10)
+            .map(|n| format!("https://img.example/{n}.jpg"))
+            .collect();
+        let origin = Some("https://facebed.example");
+
+        let html = format_full_post_embed(&post, 0, origin);
+        assert!(!html.contains("+ media"));
+        assert_eq!(html.matches("og:image").count(), 4);
+
+        post.image_links.push("https://img.example/10.jpg".into());
+        let html = format_full_post_embed(&post, 0, origin);
+        assert!(html.contains("contains 10+ media"));
+    }
+
+    #[test]
+    fn footer_counts_a_cut_short_grid_in_full() {
+        let mut post = sample_post();
+        post.image_links = (0..5)
+            .map(|n| format!("https://img.example/{n}.jpg"))
+            .collect();
+        post.photo_set = Some(crate::parsers::PhotoSet {
+            token: "pcb.1".into(),
+            count: 12,
+        });
+
+        let html = format_full_post_embed(&post, 0, Some("https://facebed.example"));
+        assert!(html.contains("contains 10+ media"));
     }
 
     #[test]

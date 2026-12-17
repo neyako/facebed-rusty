@@ -17,7 +17,9 @@
 //! fbcdn query strings, and refuses to write if a session token survives.
 //! Still read the file before committing it.
 
-use super::{json_post, photocom, reels, single_photo, video_watch, ParsedPost, ParserCtx};
+use super::{
+    json_post, photo_set, photocom, reels, single_photo, video_watch, ParsedPost, ParserCtx,
+};
 use crate::error::FacebedResult;
 use crate::fetch::FetchedPage;
 use serde_json::Value;
@@ -43,6 +45,15 @@ fn parse(kind: &str, path: &str, page: &FetchedPage) -> FacebedResult<ParsedPost
         "photocom" => photocom::parse_page(path, page),
         "post" => json_post::parse_fetched_post(&ctx(), path, page),
         other => panic!("unknown fixture kind {other}"),
+    }
+}
+
+fn describe(kind: &str, path: &str, page: &FetchedPage) -> Option<String> {
+    match kind {
+        "photo_set" => Some(photo_set::parse_html(page.html.as_bytes()))
+            .filter(|photos| !photos.is_empty())
+            .map(|photos| format!("{photos:?}")),
+        _ => parse(kind, path, page).ok().map(|post| format!("{post:?}")),
     }
 }
 
@@ -185,9 +196,8 @@ fn capture_fixture() {
 
     let output = |items: &[Item]| {
         page(build(items), &path)
-            .and_then(|p| parse(&kind, &path, &p))
-            .map(|post| format!("{post:?}"))
             .ok()
+            .and_then(|p| describe(&kind, &path, &p))
     };
     let baseline = output(&items).expect("parser must succeed on the raw page");
     let ok = |items: &[Item]| output(items).as_ref() == Some(&baseline);
@@ -218,10 +228,10 @@ fn capture_fixture() {
     ] {
         assert!(!html.contains(token), "{token} survived minimization");
     }
-    let post = parse(&kind, &path, &page(html.clone(), &path).unwrap())
+    let parsed = describe(&kind, &path, &page(html.clone(), &path).unwrap())
         .expect("parser must still succeed after scrubbing");
     std::fs::write(&out, &html).unwrap();
-    println!("wrote {out} ({} bytes)\n{post:#?}", html.len());
+    println!("wrote {out} ({} bytes)\n{parsed}", html.len());
 }
 
 // ---- fixtures ------------------------------------------------------------
@@ -303,4 +313,30 @@ fn album_photo_fixture_renders_through_both_photo_parsers() {
     // it must fall back to the same single-photo embed.
     let via_photocom = fixture("album_photo", "photocom", path);
     assert_eq!(format!("{via_photocom:?}"), format!("{single:?}"));
+}
+
+#[test]
+fn photo_grid_post_fills_in_from_its_media_set() {
+    let mut post = fixture(
+        "photo_grid_post",
+        "post",
+        "NASAScience/posts/pfbid02DiWZ1BTA2Fy7MwMABV8NRLNruCpqZ6bWmEYnzD74g2HLd2nLgtppH84YiS7uSd5Ll",
+    );
+    assert_eq!(post.author_name, "NASA Science");
+    assert_eq!(post.image_links.len(), 5);
+    assert_eq!(post.missing_photo_set(), Some("pcb.1638841104948973"));
+
+    let html = std::fs::read(format!(
+        "{}/src/parsers/fixtures/photo_set.html",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let photos = photo_set::parse_html(&html);
+    assert_eq!(photos.len(), 6);
+
+    let first_five = post.image_links.clone();
+    post.add_photos(photos.clone());
+    assert_eq!(post.image_links[..5], first_five);
+    assert_eq!(post.image_links[5], photos[5]);
+    assert_eq!(post.missing_photo_set(), None);
 }

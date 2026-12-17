@@ -156,6 +156,7 @@ fn parsed_post_from_comment(
         shares: "null".into(),
         video_links,
         thumbnail,
+        photo_set: None,
     })
 }
 
@@ -345,6 +346,7 @@ mod tests {
             shares: "3".into(),
             video_links: Vec::new(),
             thumbnail: None,
+            photo_set: None,
         };
 
         // When

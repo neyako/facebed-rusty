@@ -21,6 +21,7 @@ fn post(text: String, image_links: Vec<&str>) -> ParsedPost {
         shares: "2".to_owned(),
         video_links: Vec::new(),
         thumbnail: None,
+        photo_set: None,
     }
 }
 
@@ -496,37 +497,24 @@ fn status_json_keeps_mastodon_image_attachments_in_source_order() {
 }
 
 #[test]
-fn status_json_limits_gallery_to_first_four_images() {
-    let fifth = "https://img.example/fifth.jpg";
+fn status_json_limits_gallery_to_first_ten_images() {
+    let urls: Vec<String> = (1..=11)
+        .map(|n| format!("https://img.example/{n}.jpg"))
+        .collect();
     let post = post(
         "gallery".to_owned(),
-        vec![
-            "https://img.example/first.jpg",
-            "https://img.example/second.jpg",
-            "https://img.example/third.jpg",
-            "https://img.example/fourth.jpg",
-            fifth,
-        ],
+        urls.iter().map(String::as_str).collect(),
     );
 
     let json: Value =
         serde_json::from_str(&status_json("123", &post, "https://facebed.example")).unwrap();
     let attachments = json["media_attachments"].as_array().unwrap();
 
-    assert_eq!(attachments.len(), 4);
     assert_eq!(
         attachments
             .iter()
             .map(|attachment| attachment["url"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        vec![
-            "https://img.example/first.jpg",
-            "https://img.example/second.jpg",
-            "https://img.example/third.jpg",
-            "https://img.example/fourth.jpg",
-        ]
+        urls[..10]
     );
-    assert!(attachments
-        .iter()
-        .all(|attachment| attachment["url"] != fifth));
 }

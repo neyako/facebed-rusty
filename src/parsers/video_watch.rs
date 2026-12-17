@@ -169,6 +169,7 @@ pub(crate) fn parse_page(post_path: &str, page: &FetchedPage) -> FacebedResult<P
         shares: "null".into(),
         video_links: vec![video_link],
         thumbnail,
+        photo_set: None,
     })
 }
 

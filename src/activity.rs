@@ -5,6 +5,7 @@ use serde_json::json;
 use url::Url;
 
 const MAX_STATUS_BYTES: usize = 2_048;
+pub const MAX_GALLERY_MEDIA: usize = 10;
 
 fn is_eligible_url(post_url: &str) -> bool {
     post_url.len() <= MAX_STATUS_BYTES && url_clean::is_facebook_page_url(post_url)
@@ -110,7 +111,7 @@ pub fn status_json(id: &str, post: &crate::parsers::ParsedPost, origin: &str) ->
     } else {
         post.image_links
             .iter()
-            .take(4)
+            .take(MAX_GALLERY_MEDIA)
             .enumerate()
             .map(|(index, url)| {
                 json!({

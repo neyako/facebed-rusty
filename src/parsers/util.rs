@@ -1,7 +1,7 @@
 use crate::error::FacebedError;
 use crate::fetch::profile_handle_from_url;
 use crate::jq;
-use crate::parsers::{PostContext, ReactionKind};
+use crate::parsers::{PhotoSet, PostContext, ReactionKind};
 use serde_json::Value;
 use url::Url;
 
@@ -228,6 +228,7 @@ pub struct Story {
     pub text: String,
     pub image_links: Vec<String>,
     pub video_links: Vec<String>,
+    pub photo_set: Option<PhotoSet>,
     pub url: String,
     pub author_id: String,
     pub attached: Option<Box<Story>>,
@@ -267,6 +268,7 @@ impl Story {
 
         let mut image_links = images_from_post(story_json);
         let mut video_links = videos_from_post(story_json);
+        let photo_set = truncated_photo_set(story_json);
 
         let attached = match story_json.get("attached_story") {
             Some(att) if att.is_object() && att.get("actors").is_some() => {
@@ -293,6 +295,7 @@ impl Story {
             text,
             image_links,
             video_links,
+            photo_set,
             url,
             author_id,
             attached,
@@ -382,6 +385,26 @@ pub fn images_from_post(post_json: &Value) -> Vec<String> {
         }
     }
     Vec::new()
+}
+
+/// The media set of a photo grid holding fewer nodes than its `count`.
+pub fn truncated_photo_set(post_json: &Value) -> Option<PhotoSet> {
+    jq::all(post_json, "attachment")
+        .into_iter()
+        .find_map(|attachment| {
+            let grid = attachment.get("all_subattachments")?;
+            let count = usize::try_from(grid.get("count")?.as_u64()?).ok()?;
+            let nodes = grid.get("nodes")?.as_array()?.len();
+            if count <= nodes {
+                return None;
+            }
+            let token =
+                val_str_at(attachment, "mediaset_token").filter(|token| !token.is_empty())?;
+            Some(PhotoSet {
+                token: token.to_owned(),
+                count,
+            })
+        })
 }
 
 /// Video URLs from any post-json subtree.
@@ -713,10 +736,11 @@ fn reaction_number(value: &Value) -> Option<f64> {
 mod tests {
     use super::{
         author_avatar_in_node, author_handle_in_node, author_id_in_node, human_format,
-        images_from_post, interaction_counts_with_reaction_ids, top_reactions_from_feedback, Story,
+        images_from_post, interaction_counts_with_reaction_ids, top_reactions_from_feedback,
+        truncated_photo_set, Story,
     };
     use crate::error::FacebedError;
-    use crate::parsers::ReactionKind;
+    use crate::parsers::{PhotoSet, ReactionKind};
     use serde_json::json;
     use serde_json::Value;
 
@@ -940,6 +964,27 @@ mod tests {
         assert_eq!(author_id_in_node(&author), None);
         assert_eq!(author_handle_in_node(&author), None);
         assert_eq!(author_avatar_in_node(&author), None);
+    }
+
+    #[test]
+    fn photo_set_only_for_a_grid_cut_short() {
+        let grid = |count: u64| {
+            json!({
+                "attachment": {
+                    "all_subattachments": {"count": count, "nodes": [{}, {}, {}, {}, {}]},
+                    "mediaset_token": "pcb.123"
+                }
+            })
+        };
+
+        assert_eq!(truncated_photo_set(&grid(5)), None);
+        assert_eq!(
+            truncated_photo_set(&grid(6)),
+            Some(PhotoSet {
+                token: "pcb.123".into(),
+                count: 6
+            })
+        );
     }
 
     #[test]

@@ -217,6 +217,7 @@ pub(crate) fn parse_reel(
         shares,
         video_links: vec![video_link],
         thumbnail,
+        photo_set: None,
     })
 }
 
