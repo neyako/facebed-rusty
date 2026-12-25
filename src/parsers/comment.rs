@@ -1,6 +1,6 @@
 use crate::error::{FacebedError, FacebedResult};
-use crate::fetch::{is_guest, EarlyFetch, FetchedPage, JsonBlockText};
-use crate::jq;
+use crate::fetch::{is_guest, EarlyFetch, FetchedPage};
+use crate::jq::{self, Tree};
 use crate::parsers::json_post::{parse_comment_parent, parse_fetched_post};
 use crate::parsers::util::{
     author_avatar_in_node, author_handle_in_node, author_id_in_node, b64_decode_ascii,
@@ -22,8 +22,11 @@ pub(crate) fn comment_id_in(path: &str) -> Option<String> {
 }
 
 /// Any object with a comment body and an author is a candidate comment node.
-fn candidate_comment_nodes(bloc: &Value) -> Vec<&Value> {
+fn candidate_comment_nodes(bloc: &impl Tree) -> Vec<&Value> {
     let mut out = Vec::new();
+    if !jq::has(bloc, &["preferred_body"]) {
+        return out;
+    }
     for edges in jq::all(bloc, "edges") {
         let Some(arr) = edges.as_array() else {
             continue;
@@ -74,12 +77,9 @@ fn node_has_id(node: &Value, comment_id: &str) -> bool {
     false
 }
 
-fn find_comment_node<'a>(blocks: &'a [JsonBlockText], comment_id: &str) -> Option<&'a Value> {
+fn find_comment_node<'a>(blocks: &'a [impl Tree], comment_id: &str) -> Option<&'a Value> {
     blocks
         .iter()
-        // Decoded blocks stay in memory, so decode only those with comments.
-        .filter(|b| b.text.contains("preferred_body"))
-        .filter_map(JsonBlockText::json)
         .flat_map(|b| candidate_comment_nodes(b))
         .find(|n| node_matches_id(n, comment_id))
 }
@@ -342,7 +342,7 @@ mod tests {
 
     #[test]
     fn finds_comment_by_legacy_fbid() {
-        let blocks = vec![JsonBlockText::new(comment_block().to_string())];
+        let blocks = vec![comment_block()];
         let node = find_comment_node(&blocks, "111").unwrap();
         assert_eq!(
             node.pointer("/preferred_body/text")
@@ -353,7 +353,7 @@ mod tests {
 
     #[test]
     fn finds_comment_by_base64_id_when_no_legacy_fbid() {
-        let blocks = vec![JsonBlockText::new(comment_block().to_string())];
+        let blocks = vec![comment_block()];
         let node = find_comment_node(&blocks, "222").unwrap();
         assert_eq!(
             node.pointer("/preferred_body/text")
@@ -364,13 +364,13 @@ mod tests {
 
     #[test]
     fn missing_comment_returns_none() {
-        let blocks = vec![JsonBlockText::new(comment_block().to_string())];
+        let blocks = vec![comment_block()];
         assert!(find_comment_node(&blocks, "333").is_none());
     }
 
     #[test]
     fn extracts_parsed_post_fields_from_comment_node() {
-        let blocks = vec![JsonBlockText::new(comment_block().to_string())];
+        let blocks = vec![comment_block()];
         let node = find_comment_node(&blocks, "222").unwrap();
         let post = parsed_post_from_comment(node, "reel/999?comment_id=222", None).unwrap();
 
@@ -397,7 +397,7 @@ mod tests {
 
     #[test]
     fn text_only_comment_uses_feedback_url_and_reactions() {
-        let blocks = vec![JsonBlockText::new(comment_block().to_string())];
+        let blocks = vec![comment_block()];
         let node = find_comment_node(&blocks, "111").unwrap();
         let post = parsed_post_from_comment(node, "reel/999?comment_id=111", None).unwrap();
 
@@ -411,7 +411,7 @@ mod tests {
     #[test]
     fn comment_keeps_parent_post_as_context() {
         // Given
-        let blocks = vec![JsonBlockText::new(comment_block().to_string())];
+        let blocks = vec![comment_block()];
         let node = find_comment_node(&blocks, "111").unwrap();
         let parent = ParsedPost {
             author_name: "Parent Author".into(),

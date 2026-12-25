@@ -156,8 +156,8 @@ Each parser module exposes an async `process(ctx, post_path) -> FacebedResult<Pa
 (or `json_post::process_draft`, `comment::CommentRead`) called from `routes::run_parser`. It fetches with
 `ctx.fetcher.fetch(post_path)` (or streaming early-stop for posts and reels, and guest reads of comments and watch pages) and hands
 the `FetchedPage` to a sync parse function (`parse_page`, `parse_reel`, `parse_fetched_post`)
-that tests call directly. Parsing uses `get_json_blocks` + `jq::first/all/has` to drill
-into FB's JSON blobs.
+that tests call directly. Parsing uses `FetchedPage::json_block_texts` +
+`jq::first/all/has` to drill into FB's JSON blobs.
 
 - **`json_post`** (`parsers/json_post.rs`) — default post. Tries `data.comet_ufi_summary_and_actions_renderer`, then `node_v2.comet_sections`, then `node.comet_sections`, then group hoisted feed. Builds a `Story` (`util::Story::from_json`) which recursively handles `attached_story` for shared posts. Streams via `fetch_until` with `PARTIAL_STREAM_DEADLINE` (4.5s) to cut throttled gated-group shells early.
   Guests at random get an empty shell of a public page post: status 200, ~360 KB, the
@@ -215,6 +215,12 @@ Recursive walker over `serde_json::Value`. `jq::first(root, "key")` finds first 
 anywhere in the tree. `jq::all` collects all. `jq::has(root, &["k1", "k2"])` AND-existence.
 This is how the code stays robust against FB shuffling their JSON shape — never hardcode a path,
 search by key.
+
+They take any `jq::Tree`: a decoded `Value`, or a page's `JsonBlockText`. Decoding every block
+of a page was most of its CPU time, so a search in a block first checks the block's text for
+the key or id being searched, and decodes it only on a hit (or when a JSON escape could hide
+one). Reading a block any other way (`value()`) decodes it, so nothing has to be declared up
+front. Test builds decode every skipped block anyway and panic if it held the word.
 
 ### Error codes (error.rs)
 

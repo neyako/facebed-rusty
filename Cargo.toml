@@ -33,6 +33,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 regex = "1"
+memchr = "2"
 url = "2"
 html-escape = "0.2"
 percent-encoding = "2"

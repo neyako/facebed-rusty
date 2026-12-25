@@ -1,6 +1,6 @@
 use crate::error::{FacebedError, FacebedResult};
-use crate::fetch::{get_json_blocks, is_guest, EarlyFetch, FetchedPage};
-use crate::jq;
+use crate::fetch::{is_guest, EarlyFetch, FetchedPage};
+use crate::jq::{self, Tree};
 use crate::parsers::util::{
     author_avatar_in_node, author_handle_in_node, author_id_in_node, contains_bytes, contains_id,
     direct_video_link, find_in_object_with_id, human_format, parse_timestamp, thumbnail_in_node,
@@ -121,12 +121,11 @@ pub(crate) fn parse_reel(
     post_path: &str,
     page: &FetchedPage,
 ) -> FacebedResult<ParsedPost> {
-    let html = page.document();
-    let blocks = get_json_blocks(html, true);
+    let blocks = page.json_block_texts();
 
     let target_video_id = reel_id_from_path(post_path);
-    let selected = match select_content_node(&blocks, target_video_id)
-        .or_else(|| select_guest_story(&blocks, target_video_id?))
+    let selected = match select_content_node(blocks, target_video_id)
+        .or_else(|| select_guest_story(blocks, target_video_id?))
     {
         Some(selected) => selected,
         None => {
@@ -134,7 +133,7 @@ pub(crate) fn parse_reel(
             // video and reference the requested reel only as a client-side
             // seed — nothing for this id is in the page. No data, not a
             // parser bug.
-            if is_deep_dive_shell(&blocks) {
+            if is_deep_dive_shell(blocks) {
                 return Err(FacebedError::no_data(format!(
                     "reel {} not server-rendered (deep-dive shell)",
                     target_video_id.unwrap_or_default()
@@ -149,7 +148,7 @@ pub(crate) fn parse_reel(
     };
 
     let video_id = selected.video_id.as_str();
-    let video_link = find_video_link(&blocks, &selected.media, video_id).ok_or_else(|| {
+    let video_link = find_video_link(blocks, &selected.media, video_id).ok_or_else(|| {
         FacebedError::parse_with(
             "Invalid reels link (vn)",
             page.html.clone(),
@@ -157,7 +156,7 @@ pub(crate) fn parse_reel(
         )
     })?;
 
-    let owner = find_owner_with_name(&blocks, &selected.context, video_id).ok_or_else(|| {
+    let owner = find_owner_with_name(blocks, &selected.context, video_id).ok_or_else(|| {
         FacebedError::parse_with(
             "Invalid reels link (own)",
             page.html.clone(),
@@ -183,15 +182,15 @@ pub(crate) fn parse_reel(
     })?;
 
     let post_url = find_shareable_url(&selected.context)
-        .or_else(|| find_shareable_url_from_blocks(&blocks, video_id))
+        .or_else(|| find_shareable_url_from_blocks(blocks, video_id))
         .unwrap_or_else(|| crate::url_clean::ensure_absolute(post_path));
 
     let date = find_creation_time(&selected.context)
-        .or_else(|| find_creation_time_from_blocks(&blocks, video_id))
+        .or_else(|| find_creation_time_from_blocks(blocks, video_id))
         .unwrap_or(0);
-    let post_text = find_message_text(&blocks, &selected.context, video_id);
+    let post_text = find_message_text(blocks, &selected.context, video_id);
 
-    let (likes, cmts, shares) = get_reaction_counts(&blocks, is_ig, video_id).unwrap_or((
+    let (likes, cmts, shares) = get_reaction_counts(blocks, is_ig, video_id).unwrap_or((
         "null".into(),
         "null".into(),
         "null".into(),
@@ -205,7 +204,7 @@ pub(crate) fn parse_reel(
         thumbnail_in_node(&selected.media).or_else(|| thumbnail_in_node(&selected.context));
 
     let author_avatar_url =
-        author_avatar_in_node(&owner).or_else(|| find_avatar_for_author_id(&blocks, &owner_id));
+        author_avatar_in_node(&owner).or_else(|| find_avatar_for_author_id(blocks, &owner_id));
 
     Ok(ParsedPost {
         author_name: op_name,
@@ -228,7 +227,7 @@ pub(crate) fn parse_reel(
     })
 }
 
-fn find_avatar_for_author_id(blocks: &[Value], author_id: &str) -> Option<String> {
+fn find_avatar_for_author_id(blocks: &[impl Tree], author_id: &str) -> Option<String> {
     blocks
         .iter()
         .find_map(|block| find_in_object_with_id(block, author_id, &author_avatar_in_node))
@@ -238,7 +237,7 @@ fn find_avatar_for_author_id(blocks: &[Value], author_id: &str) -> Option<String
 /// in the same block, but `browser_native_sd_url` no longer exists. Match on `creation_story`
 /// that has either modern (`videoDeliveryResponseFragment`) or context (`short_form_video_context`).
 fn select_content_node(
-    blocks: &[Value],
+    blocks: &[impl Tree],
     target_video_id: Option<&str>,
 ) -> Option<SelectedContentNode> {
     if let Some(target_video_id) = target_video_id {
@@ -282,7 +281,7 @@ fn select_content_node(
 
 /// Guests only: on a cookie page this could match before the richer story has
 /// streamed, and [`EarlyReel`] would stop on a poorer embed.
-fn select_guest_story(blocks: &[Value], video_id: &str) -> Option<SelectedContentNode> {
+fn select_guest_story(blocks: &[impl Tree], video_id: &str) -> Option<SelectedContentNode> {
     if !is_guest() {
         return None;
     }
@@ -299,7 +298,7 @@ fn select_guest_story(blocks: &[Value], video_id: &str) -> Option<SelectedConten
 
 /// The requested reel's story on a page read without cookies. Its `id` is
 /// base64 there, so match the video it plays.
-pub fn guest_story<'a>(block: &'a Value, video_id: &str) -> Option<&'a Value> {
+pub fn guest_story<'a>(block: &'a impl Tree, video_id: &str) -> Option<&'a Value> {
     jq::all(block, "creation_story").into_iter().find(|story| {
         story
             .pointer(PLAYBACK_VIDEO)
@@ -327,7 +326,7 @@ fn selected_content(
 /// Deep-dive shell detector: the page carries video delivery data (some
 /// video exists) but zero `creation_story` nodes (no reel story was SSR'd).
 /// Any embed built from such a page would be the wrong video.
-fn is_deep_dive_shell(blocks: &[Value]) -> bool {
+fn is_deep_dive_shell(blocks: &[impl Tree]) -> bool {
     blocks
         .iter()
         .any(|b| jq::has(b, &["videoDeliveryResponseFragment"]))
@@ -341,7 +340,10 @@ fn is_strict_content_story(candidate: &Value) -> bool {
         || jq::first(candidate, "playable_url").is_some()
 }
 
-fn find_creation_story_media(blocks: &[Value], target_video_id: &str) -> Option<(Value, Value)> {
+fn find_creation_story_media(
+    blocks: &[impl Tree],
+    target_video_id: &str,
+) -> Option<(Value, Value)> {
     let mut candidates = Vec::new();
     for block in blocks {
         for story in jq::all(block, "creation_story") {
@@ -378,7 +380,7 @@ fn find_creation_story_media(blocks: &[Value], target_video_id: &str) -> Option<
 }
 
 fn find_target_media_context(
-    blocks: &[Value],
+    blocks: &[impl Tree],
     target_video_id: &str,
     owner_id: &str,
 ) -> Option<Value> {
@@ -412,11 +414,14 @@ fn find_target_media_context(
 }
 
 fn collect_target_media_contexts<'a>(
-    node: &'a Value,
+    node: &'a impl Tree,
     target_video_id: &str,
     owner_id: &str,
     contexts: &mut Vec<&'a Value>,
 ) {
+    let Some(node) = node.holding(target_video_id) else {
+        return;
+    };
     match node {
         Value::Object(map) => {
             if has_target_media_context(node)
@@ -456,7 +461,11 @@ fn has_target_attachment(node: &Value, target_video_id: &str) -> bool {
         })
 }
 
-fn find_delivery_fallback_candidate(node: &Value, target_video_id: &str) -> Option<(Value, Value)> {
+fn find_delivery_fallback_candidate(
+    node: &impl Tree,
+    target_video_id: &str,
+) -> Option<(Value, Value)> {
+    let node = node.holding(target_video_id)?;
     match node {
         Value::Object(map) => {
             if matches_target_delivery(node, target_video_id) && has_comment_renderer(node) {
@@ -531,7 +540,7 @@ pub fn reel_id_from_path(post_path: &str) -> Option<&str> {
 }
 
 fn find_video_link(
-    blocks: &[Value],
+    blocks: &[impl Tree],
     content_node: &Value,
     target_video_id: &str,
 ) -> Option<String> {
@@ -548,7 +557,11 @@ fn find_video_link(
 
 /// Prefer the owner attached to the matched video node. FB pages include
 /// unrelated owner objects for sidebars, comments, and recommendations.
-fn find_owner_with_name(blocks: &[Value], content_node: &Value, video_id: &str) -> Option<Value> {
+fn find_owner_with_name(
+    blocks: &[impl Tree],
+    content_node: &Value,
+    video_id: &str,
+) -> Option<Value> {
     if let Some(owner) = owner_from_node(content_node) {
         return Some(owner);
     }
@@ -615,7 +628,7 @@ fn owner_has_name(owner: &Value) -> bool {
         && author_id_in_node(owner).is_some()
 }
 
-fn find_shareable_url(node: &Value) -> Option<String> {
+fn find_shareable_url(node: &impl Tree) -> Option<String> {
     jq::all(node, "short_form_video_context")
         .into_iter()
         .find_map(|ctx| {
@@ -625,27 +638,27 @@ fn find_shareable_url(node: &Value) -> Option<String> {
         })
 }
 
-fn find_shareable_url_from_blocks(blocks: &[Value], video_id: &str) -> Option<String> {
+fn find_shareable_url_from_blocks(blocks: &[impl Tree], video_id: &str) -> Option<String> {
     blocks
         .iter()
         .filter(|block| contains_id(block, video_id))
         .find_map(find_shareable_url)
 }
 
-fn find_creation_time(node: &Value) -> Option<i64> {
+fn find_creation_time(node: &impl Tree) -> Option<i64> {
     jq::all(node, "creation_time")
         .into_iter()
         .find_map(parse_timestamp)
 }
 
-fn find_creation_time_from_blocks(blocks: &[Value], video_id: &str) -> Option<i64> {
+fn find_creation_time_from_blocks(blocks: &[impl Tree], video_id: &str) -> Option<i64> {
     blocks
         .iter()
         .filter(|block| contains_id(block, video_id))
         .find_map(find_creation_time)
 }
 
-fn find_message_text(blocks: &[Value], content_node: &Value, video_id: &str) -> String {
+fn find_message_text(blocks: &[impl Tree], content_node: &Value, video_id: &str) -> String {
     if has_target_media_context(content_node) {
         return direct_message_text(content_node).unwrap_or_default();
     }
@@ -661,7 +674,7 @@ fn find_message_text(blocks: &[Value], content_node: &Value, video_id: &str) -> 
         return String::new();
     }
     for bloc in blocks {
-        if let Some(text) = first_message_text(bloc) {
+        if let Some(text) = first_message_text(bloc.value()) {
             return text;
         }
     }
@@ -697,7 +710,8 @@ fn message_text(message: &Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn linked_message_text(node: &Value, video_id: &str) -> Option<String> {
+fn linked_message_text(node: &impl Tree, video_id: &str) -> Option<String> {
+    let node = node.holding(video_id)?;
     match node {
         Value::Object(map) => {
             let linked = ["id", "video_id", "videoId", "videoID"]
@@ -720,7 +734,7 @@ fn linked_message_text(node: &Value, video_id: &str) -> Option<String> {
 }
 
 fn get_reaction_counts(
-    blocks: &[Value],
+    blocks: &[impl Tree],
     is_ig: bool,
     video_id: &str,
 ) -> Option<(String, String, String)> {
@@ -777,6 +791,8 @@ mod tests {
     use crate::fetch::ACCOUNT_OVERRIDE;
     use crate::parsers::util::{author_avatar_in_node, author_id_in_node, contains_id, val_str_at};
     use serde_json::{json, Value};
+
+    const NO_BLOCKS: &[Value] = &[];
 
     #[test]
     fn metadata_fallback_ignores_unrelated_recommendations() {
@@ -869,7 +885,7 @@ mod tests {
             }
         });
 
-        let owner = find_owner_with_name(&[], &content, "123").unwrap();
+        let owner = find_owner_with_name(NO_BLOCKS, &content, "123").unwrap();
         assert_eq!(
             owner.get("name").and_then(Value::as_str),
             Some("Context Owner")
@@ -891,7 +907,7 @@ mod tests {
             }
         });
 
-        let owner = find_owner_with_name(&[], &content, "123").unwrap();
+        let owner = find_owner_with_name(NO_BLOCKS, &content, "123").unwrap();
         assert_eq!(
             owner.get("name").and_then(Value::as_str),
             Some("Direct Context Owner")
@@ -915,7 +931,7 @@ mod tests {
             }
         });
 
-        let owner = find_owner_with_name(&[], &content, "123").unwrap();
+        let owner = find_owner_with_name(NO_BLOCKS, &content, "123").unwrap();
         assert_eq!(
             owner.get("name").and_then(Value::as_str),
             Some("Target Context Owner")
@@ -1042,7 +1058,7 @@ mod tests {
             "related": {"id": "decoy-video", "playable_url": "https://video.example/decoy.mp4"}
         });
 
-        assert_eq!(find_video_link(&[], &content, "target-video"), None);
+        assert_eq!(find_video_link(NO_BLOCKS, &content, "target-video"), None);
     }
 
     #[test]
@@ -1054,7 +1070,7 @@ mod tests {
         });
 
         assert_eq!(
-            find_video_link(&[], &content, "target-video"),
+            find_video_link(NO_BLOCKS, &content, "target-video"),
             Some("https://video.example/target.mp4".to_string())
         );
     }
@@ -1081,7 +1097,7 @@ mod tests {
             }
         });
 
-        assert_eq!(find_video_link(&[], &content, "target-video"), None);
+        assert_eq!(find_video_link(NO_BLOCKS, &content, "target-video"), None);
     }
 
     #[test]
@@ -1100,7 +1116,7 @@ mod tests {
         });
 
         assert_eq!(
-            find_video_link(&[], &content, "target-video"),
+            find_video_link(NO_BLOCKS, &content, "target-video"),
             Some("https://video.example/target.mp4".to_string())
         );
     }
@@ -1113,7 +1129,7 @@ mod tests {
         });
 
         assert_eq!(
-            find_video_link(&[], &content, "target-video"),
+            find_video_link(NO_BLOCKS, &content, "target-video"),
             Some("https://video.example/hd.mp4".to_string())
         );
     }
@@ -1685,11 +1701,11 @@ mod tests {
             ]
         });
 
-        let owner =
-            find_owner_with_name(&[], &content, "1013234327723021").expect("direct target actor");
+        let owner = find_owner_with_name(NO_BLOCKS, &content, "1013234327723021")
+            .expect("direct target actor");
 
         assert_eq!(
-            find_message_text(&[], &content, "1013234327723021"),
+            find_message_text(NO_BLOCKS, &content, "1013234327723021"),
             "TARGET CAPTION"
         );
         assert_eq!(
@@ -1725,7 +1741,7 @@ mod tests {
             ]
         });
 
-        assert!(find_owner_with_name(&[], &content, "1013234327723021").is_none());
+        assert!(find_owner_with_name(NO_BLOCKS, &content, "1013234327723021").is_none());
     }
 
     #[test]

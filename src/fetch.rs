@@ -120,6 +120,7 @@ impl FetchedPage {
         self.deadline_cut
     }
 
+    /// The page's JSON blocks, largest first, each decoded when first needed.
     pub fn json_block_texts(&self) -> &[JsonBlockText] {
         self.json_blocks
             .get_or_init(|| get_json_block_texts(self.document(), true))
@@ -1447,7 +1448,6 @@ fn is_guest_reel(page: &FetchedPage, post_path: &str) -> bool {
             page.json_block_texts()
                 .iter()
                 .filter(|block| block.text.contains("playback_video"))
-                .filter_map(JsonBlockText::json)
                 .any(|block| reels::guest_story(block, video_id).is_some())
         })
 }
@@ -1461,10 +1461,15 @@ pub fn check_or_raise(page: &FetchedPage, post_path: &str) -> FacebedResult<()> 
     Ok(())
 }
 
+/// A `\uXXXX` escape that decodes to an ASCII letter, digit or underscore.
+static ESCAPED_WORD_CHAR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\\u00(?:3[0-9]|[46][1-9a-fA-F]|[57][0-9aA]|5[fF])").unwrap());
+
 #[derive(Default)]
 pub struct JsonBlockText {
     pub text: String,
     parsed: OnceLock<Option<Value>>,
+    escaped_word: OnceLock<bool>,
 }
 
 impl JsonBlockText {
@@ -1485,6 +1490,34 @@ impl JsonBlockText {
         self.parsed
             .into_inner()
             .unwrap_or_else(|| serde_json::from_str(&self.text).ok())
+    }
+}
+
+/// Decoding every block is most of a page's CPU time, so a search for a key or
+/// id skips blocks whose text rules it out. Reading a block any other way
+/// decodes it.
+impl jq::Tree for JsonBlockText {
+    fn value(&self) -> &Value {
+        self.json().unwrap_or(&Value::Null)
+    }
+
+    fn holding(&self, word: &str) -> Option<&Value> {
+        // A word JSON escapes could hide is never ruled out.
+        let escapable = |byte: u8| !byte.is_ascii_alphanumeric() && byte != b'_';
+        if self.text.contains(word)
+            || word.bytes().any(escapable)
+            || *self
+                .escaped_word
+                .get_or_init(|| ESCAPED_WORD_CHAR_RE.is_match(&self.text))
+        {
+            return self.json();
+        }
+        #[cfg(test)]
+        assert!(
+            !serde_json::from_str::<Value>(&self.text).is_ok_and(|v| v.to_string().contains(word)),
+            "skipped a block holding {word}"
+        );
+        None
     }
 }
 
@@ -1523,9 +1556,11 @@ mod tests {
         facebook_share_target, find_head_end, head_target_usable, is_group_landing_target,
         is_login_wall, is_named_handle, is_post_like_share_target, leaves_profile_link,
         leaves_share_link, max_size_from_url, profile_handle_from_url, share_resolution_usable,
-        Fetcher,
+        Fetcher, JsonBlockText,
     };
     use crate::cookies::CookieJar;
+    use crate::jq::{self, Tree};
+    use crate::parsers::util::contains_id;
     use scraper::Html;
     use std::sync::Arc;
     use std::time::Instant;
@@ -1596,6 +1631,35 @@ mod tests {
         // The background HEAD caught it, so the next answer waits for a HEAD.
         tokio::task::yield_now().await;
         assert_eq!(fetcher.video_exceeds(&liar, VIDEO_LIMIT).await, Some(true));
+    }
+
+    #[test]
+    fn json_block_searches_see_through_escapes_and_number_ids() {
+        for text in [
+            r#"{"id":"123","owner":{"name":"A"}}"#,
+            r#"{"id":123,"owner":{"name":"A"}}"#,
+            r#"{"id":"\u00312\u0033","\u006fwn\u0065r":{"name":"A"}}"#,
+        ] {
+            let block = JsonBlockText::new(text.into());
+            assert!(jq::has(&block, &["owner"]), "{text}");
+            assert_eq!(jq::all(&block, "name").len(), 1, "{text}");
+            assert!(contains_id(&block, "123"), "{text}");
+        }
+        let block = JsonBlockText::new(r#"{"id":"a\/b\u003d"}"#.into());
+        assert!(contains_id(&block, "a/b="));
+    }
+
+    #[test]
+    fn json_block_is_decoded_only_when_it_may_match() {
+        let block = JsonBlockText::new(r#"{"text":"Ti\u1ebfng \u00e1","n":1}"#.into());
+        assert_eq!(jq::first(&block, "owner"), None);
+        assert!(!contains_id(&block, "123"));
+        assert!(block.parsed.get().is_none());
+        assert_eq!(block.value()["n"], 1);
+
+        let broken = JsonBlockText::new(r#"{"owner":"#.into());
+        assert!(jq::first(&broken, "owner").is_none());
+        assert!(broken.value().is_null());
     }
 
     #[test]
