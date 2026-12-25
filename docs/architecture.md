@@ -49,7 +49,8 @@ assets/                   favicon (Minecraft bed), banner, index.html home page,
                           (README screenshots cropped for the home page), README images.
                           All but the README images are compiled into the binary;
                           `root` fills `{|HOST|}` from the request
-Dockerfile                multi-stage musl build → scratch image
+Dockerfile                multi-stage musl build → scratch image; jemalloc replaces musl's malloc
+                          (main.rs), tuned here to stay inside the 256 MB below
 docker-compose.yml        compose example with volume mounts
 config.example.yaml       config template
 cookies.example.json      cookies template (both single + multi-account shapes)

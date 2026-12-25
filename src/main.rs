@@ -29,6 +29,11 @@ use crate::notifier::Notifier;
 use crate::parsers::ParserCtx;
 use crate::routes::{router, AppState};
 
+// musl's own malloc takes one global lock, which stalls parallel page parses.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 /// Max Facebook post-renders in flight at once. Excess requests get a fast 503
 /// instead of piling concurrent load onto the cookie pool. Tune for your host.
 const MAX_INFLIGHT_FETCHES: usize = 16;

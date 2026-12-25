@@ -33,6 +33,27 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
+  # The image is only published from main; on a PR, check that it builds and starts.
+  image:
+    if: github.event_name == 'pull_request'
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build and start
+        run: |
+          cp config.example.yaml config.yaml
+          echo '[]' > cookies.json
+          docker compose up -d --build
+          curl -fsS --retry 10 --retry-delay 1 --retry-all-errors localhost:9812/healthz \
+            || { docker compose logs; exit 1; }
+
   # Build per-arch on a native runner. No QEMU = ~5-10x faster than emulated Rust musl builds.
   build:
     if: github.event_name != 'pull_request'

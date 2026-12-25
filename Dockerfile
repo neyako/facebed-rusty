@@ -2,7 +2,10 @@
 
 # Built natively per arch (see .github/workflows); no cross-compile target.
 FROM rust:1-alpine AS builder
-RUN apk add --no-cache musl-dev pkgconfig
+RUN apk add --no-cache musl-dev pkgconfig make
+# jemalloc's defaults keep hundreds of MB. With these, 16 parallel 7.9 MB pages
+# still fit in 256 MB; background_thread:true would add ~50 MB to that peak.
+ENV JEMALLOC_SYS_WITH_MALLOC_CONF=narenas:1,thp:never,dirty_decay_ms:20
 WORKDIR /build
 
 # Cache deps separately from src changes.

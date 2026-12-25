@@ -41,6 +41,9 @@ anyhow = "1"
 thiserror = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 
+[target.'cfg(target_env = "musl")'.dependencies]
+tikv-jemallocator = "0.8"
+
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 tokio = { version = "1", features = ["macros", "rt", "test-util"] }
