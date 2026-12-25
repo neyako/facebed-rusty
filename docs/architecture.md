@@ -145,6 +145,12 @@ that tests call directly. Parsing uses `get_json_blocks` + `jq::first/all/has` t
 into FB's JSON blobs.
 
 - **`json_post`** (`parsers/json_post.rs`) — default post. Tries `data.comet_ufi_summary_and_actions_renderer`, then `node_v2.comet_sections`, then `node.comet_sections`, then group hoisted feed. Builds a `Story` (`util::Story::from_json`) which recursively handles `attached_story` for shared posts. Streams via `fetch_until` with `PARTIAL_STREAM_DEADLINE` (4.5s) to cut throttled gated-group shells early.
+  Guests at random get an empty shell of a public page post: status 200, ~360 KB, the
+  post's `og:` tags in the head but no post data, only the login preloader (so it
+  counts as a login wall). The same URL usually works a moment later, so
+  `read_past_shell` reads it once more as the same identity, capped at 3s and only with
+  4s of budget left. A second shell, or a second read that fails, gives the first
+  error. Pages without those tags and group posts are read once.
   A post page renders at most five photos of a grid (`all_subattachments.count` > nodes);
   `Story` keeps its `mediaset_token` and `count` as `ParsedPost::photo_set`, and after
   the race `photo_set::fetch_photos` reads `/media/set/?set=<token>&type=3` until the
@@ -220,6 +226,9 @@ preloader and no `i18n_reaction_count`, but the whole reel. A guest attempt acce
 when it holds the requested reel. A cookie account never does: a dead cookie can get
 that same guest page and must still be penalized. Comment links on a reel pass the same
 check and fall back to the reel embed.
+
+`fetch_until` returns the page unchecked, because an empty shell of a public post matches
+rule 3 too; `json_post::read_past_shell` runs the check after its second read.
 
 ### Multi-cookie / multi-account (cookies.rs, routes/race.rs)
 
