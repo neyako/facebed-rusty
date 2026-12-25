@@ -2,12 +2,14 @@ use crate::cookies::CookieJar;
 use crate::error::{FacebedError, FacebedResult};
 use crate::jq;
 use crate::parsers::reels;
+use crate::parsers::util::b64_decode_ascii;
 use crate::ttl_map::TtlMap;
 use crate::url_clean::{ensure_absolute, is_facebook_media_host, is_facebook_page_host};
 use regex::Regex;
 use reqwest::{Client, RequestBuilder};
 use scraper::{Html, Selector};
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -28,6 +30,7 @@ pub struct Fetcher {
     client: Client,
     cookies: Arc<arc_swap::ArcSwap<CookieJar>>,
     media_size_cache: Mutex<TtlMap<Option<u64>>>,
+    distrust_estimates: AtomicBool,
     profile_cache: Mutex<TtlMap<Option<String>>>,
 }
 
@@ -152,6 +155,33 @@ pub(crate) const PARTIAL_STREAM_DEADLINE: Duration = Duration::from_millis(4500)
 const VIDEO_HEAD_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const VIDEO_HEAD_CACHE_MAX: usize = 256;
 
+/// Lowest bitrate believed in [`max_size_from_url`]; the lowest seen on a real
+/// video was 92 kbit/s, so less suggests that the unit changed.
+const MIN_VIDEO_BITRATE: u64 = 50_000;
+/// How far a video may exceed its estimate. The worst seen was 1.0045.
+const VIDEO_ESTIMATE_SLACK: u64 = 2;
+
+/// Largest size a video should have, from its own fbcdn URL: `bitrate` is the
+/// file's average (audio included) and base64 `efg` holds `duration_s`, whole
+/// seconds rounded down. `None` when a field is missing or implausible.
+///
+/// Of 19 real HEADs (2026-12-25, 1.4-107 MB, uploads 0-2250 days old), 18 were
+/// at or below this and one was 0.45% above it (cause unknown).
+fn max_size_from_url(url: &str) -> Option<u64> {
+    let url = Url::parse(url).ok()?;
+    if !url.host_str().is_some_and(is_facebook_media_host) {
+        return None;
+    }
+    let param = |key: &str| url.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v);
+    let bitrate: u64 = param("bitrate")?.parse().ok()?;
+    let efg: Value = serde_json::from_str(&b64_decode_ascii(&param("efg")?)?).ok()?;
+    let seconds = efg.get("duration_s")?.as_u64()?;
+    if bitrate < MIN_VIDEO_BITRATE || seconds == 0 {
+        return None;
+    }
+    Some(bitrate.checked_mul(seconds.checked_add(1)?)? / 8)
+}
+
 impl Fetcher {
     pub fn new(cookies: Arc<arc_swap::ArcSwap<CookieJar>>) -> anyhow::Result<Self> {
         let client = Client::builder()
@@ -183,6 +213,7 @@ impl Fetcher {
             client,
             cookies,
             media_size_cache: Mutex::new(TtlMap::new(VIDEO_HEAD_CACHE_TTL, VIDEO_HEAD_CACHE_MAX)),
+            distrust_estimates: AtomicBool::new(false),
             profile_cache: Mutex::new(TtlMap::new(PROFILE_CACHE_TTL, PROFILE_CACHE_MAX)),
         })
     }
@@ -302,12 +333,38 @@ impl Fetcher {
         }
     }
 
+    /// Whether a video is over `limit` bytes; `None` when its size is unknown.
+    /// Only a HEAD can say yes. When the URL's own estimate is under the limit
+    /// even with [`VIDEO_ESTIMATE_SLACK`], the answer is no without waiting for
+    /// the HEAD, which then checks the estimate in the background: one miss
+    /// and every later video waits for its HEAD again, until a restart.
+    pub async fn video_exceeds(self: &Arc<Self>, url: &str, limit: u64) -> Option<bool> {
+        let most = max_size_from_url(url)
+            .and_then(|size| size.checked_mul(VIDEO_ESTIMATE_SLACK))
+            .filter(|most| *most <= limit && !self.distrust_estimates.load(Ordering::Relaxed));
+        let Some(most) = most else {
+            return Some(self.head_content_length(url).await? > limit);
+        };
+        let (fetcher, url) = (Arc::clone(self), url.to_owned());
+        tokio::spawn(async move {
+            if let Some(size) = fetcher
+                .head_content_length(&url)
+                .await
+                .filter(|s| *s > most)
+            {
+                fetcher.distrust_estimates.store(true, Ordering::Relaxed);
+                tracing::warn!(size, most, "video url estimate was wrong; no longer used");
+            }
+        });
+        Some(false)
+    }
+
     /// HEAD the URL and return `Content-Length` if the server advertises one.
     /// Used to gate Discord embed size — Discord's media proxy refuses to
     /// inline videos past ~25 MB, so we want to detect oversize before we
     /// hand the URL off as an `og:video`. Returns `None` on transport error,
     /// non-2xx response, or missing/unparseable header.
-    pub async fn head_content_length(&self, url: &str) -> Option<u64> {
+    async fn head_content_length(&self, url: &str) -> Option<u64> {
         let host_ok = Url::parse(url)
             .ok()
             .and_then(|u| u.host_str().map(is_facebook_media_host))
@@ -1407,9 +1464,81 @@ mod tests {
         cookie_probe_blocked_reason, extract_account_name, facebook_path_from_url,
         facebook_share_target, find_head_end, head_target_usable, is_group_landing_target,
         is_login_wall, is_named_handle, is_post_like_share_target, leaves_profile_link,
-        leaves_share_link, profile_handle_from_url, share_resolution_usable,
+        leaves_share_link, max_size_from_url, profile_handle_from_url, share_resolution_usable,
+        Fetcher,
     };
+    use crate::cookies::CookieJar;
     use scraper::Html;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    const VIDEO_LIMIT: u64 = 25 * 1024 * 1024;
+    /// base64 of `{"vencode_tag":"x","duration_s":144}`, then with 0, then without.
+    const EFG_144: &str = "eyJ2ZW5jb2RlX3RhZyI6IngiLCJkdXJhdGlvbl9zIjoxNDR9";
+    const EFG_0: &str = "eyJ2ZW5jb2RlX3RhZyI6IngiLCJkdXJhdGlvbl9zIjowfQ==";
+    const EFG_NO_DURATION: &str = "eyJ2ZW5jb2RlX3RhZyI6IngifQ==";
+
+    fn video_url(host: &str, bitrate: &str, efg: &str) -> String {
+        format!("https://{host}/v/a.mp4?_nc_cat=1&bitrate={bitrate}&efg={efg}&oh=0")
+    }
+
+    #[test]
+    fn max_size_from_url_needs_every_field_to_be_plausible() {
+        let host = "video.xx.fbcdn.net";
+        // Real values: the HEAD said 6,039,596.
+        let real = video_url(host, "334937", EFG_144);
+        assert_eq!(max_size_from_url(&real), Some(6_070_733));
+        for url in [
+            format!("https://{host}/v/a.mp4"),
+            format!("https://{host}/v/a.mp4?bitrate=334937"),
+            format!("https://{host}/v/a.mp4?efg={EFG_144}"),
+            video_url(host, "fast", EFG_144),
+            video_url(host, "334", EFG_144),
+            video_url(host, "18446744073709551615", EFG_144),
+            video_url(host, "334937", "not!base64"),
+            video_url(host, "334937", EFG_0),
+            video_url(host, "334937", EFG_NO_DURATION),
+            video_url("example.com", "334937", EFG_144),
+        ] {
+            assert_eq!(max_size_from_url(&url), None, "{url}");
+        }
+    }
+
+    /// Sizes are planted in the HEAD cache, so nothing touches the network.
+    #[tokio::test]
+    async fn video_estimate_is_used_only_far_below_the_limit_and_until_it_is_wrong() {
+        let cookies = Arc::new(arc_swap::ArcSwap::from_pointee(CookieJar::empty()));
+        let fetcher = Arc::new(Fetcher::new(cookies).unwrap());
+        let video = |bitrate: &str, real_size: u64| {
+            let url = video_url("video.xx.fbcdn.net", bitrate, EFG_144);
+            let mut cache = fetcher.media_size_cache.lock().unwrap();
+            cache.insert(&url, Some(real_size), Instant::now());
+            url
+        };
+        let oversized = VIDEO_LIMIT + 1;
+
+        // Over half the limit, or far over it: the HEAD decides either way.
+        let near = video("800000", oversized);
+        assert_eq!(fetcher.video_exceeds(&near, VIDEO_LIMIT).await, Some(true));
+        let looks_huge = video("9000000", 1_000);
+        assert_eq!(
+            fetcher.video_exceeds(&looks_huge, VIDEO_LIMIT).await,
+            Some(false)
+        );
+
+        // Far under: answered from the URL, and an honest one stays trusted.
+        let honest = video("334937", 6_039_596);
+        assert_eq!(
+            fetcher.video_exceeds(&honest, VIDEO_LIMIT).await,
+            Some(false)
+        );
+        tokio::task::yield_now().await;
+        let liar = video("334938", oversized);
+        assert_eq!(fetcher.video_exceeds(&liar, VIDEO_LIMIT).await, Some(false));
+        // The background HEAD caught it, so the next answer waits for a HEAD.
+        tokio::task::yield_now().await;
+        assert_eq!(fetcher.video_exceeds(&liar, VIDEO_LIMIT).await, Some(true));
+    }
 
     #[test]
     fn facebook_path_from_url_keeps_query_for_real_targets() {

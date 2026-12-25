@@ -154,7 +154,7 @@ into FB's JSON blobs.
 - **`single_photo`** (`single_photo.rs`) — `/photo` URLs. Reads the target-bound `currMedia.image.uri` first, then falls back to the target `currMedia` block's `prefetch_uris_v2` (preserving `-1` profile photos), untargeted `currMedia`, and filtered `prefetch_uris_v2` (skipping static `rsrc.php` icons, avatars, and comment stickers).
 - **`photocom`** (`photocom.rs`) — `?type=3` image-in-comment. Adds `(💬)` suffix to author; plain album photos (`set=a.<album>`) carry no `attached_comment` and fall back to `single_photo::parse_page`.
 - **`reels`** (`reels.rs`) — short-form video. `select_content_node` matches `creation_story` with `short_form_video_context` OR `videoDeliveryResponseFragment` (modern field) OR `videoDeliveryLegacyFields` OR `playable_url`. On a page read without cookies the story's `id` is base64, so for guests only `select_guest_story` then matches `creation_story.short_form_video_context.playback_video.id` against the requested reel. Owner-with-name found by scanning every block (the rich owner lives in a different block from `creation_story`). Stops reading early (`EarlyReel` via `fetch_until_with`): FB generates the ~3.2 MB page while streaming it, and everything the embed reads lands in the first ~40% (~1.3s) of a ~1.8s read. Once the target's reaction block has streamed, each further block about the reel re-parses the prefix, and the read stops only when `parse_reel` succeeds with reactions, date, thumbnail and avatar all filled; otherwise it reads to the end. Matched the full-page result on 18/18 prod reels (2026-12-03). The earlier byte-marker scanner (removed 2026-08-29) stopped on markers alone and a failed parse cost a second full fetch; this one never refetches.
-- **`video_watch`** (`video_watch.rs`) — `/watch` and `<page>/videos/<id>` URLs. Target-bound video, owner, thumbnail, and timestamp extraction; generic-watch-feed canonical link → `NoData`.
+- **`video_watch`** (`video_watch.rs`) — `/watch` and `<page>/videos/<id>` URLs. Target-bound video, owner, thumbnail, and timestamp extraction; the author handle comes from a node with the owner's id that links to the profile (the story's actor), so `profile.php` is asked only when the page has none; generic-watch-feed canonical link → `NoData`.
 - **`stories`** (`stories.rs`) — Searches blocks for `unified_stories_with_notes.edges[].node`, preferring the bucket matching the URL's `<author_id>/<media_id>`, and pulls `playable_url` (video) or `image.uri` (photo) from `attachments[0].media`. Owner from `bucket.owner.name`. Expired or login-walled story → `NoData` (24h auto-expiry).
 - **`comment`** (`comment.rs`) — `?comment_id=` permalinks. Finds the comment node by `legacy_fbid`, `comment_id=` inside url fields, or base64-decoding node `id` (`comment:<post>_<id>`). Author rendered as `Name (💬)`; media via the shared `images_from_post`/`video_link_in_node` probes. Comment not server-rendered → `NoData` `(ccn)` and routes re-dispatches the stripped path.
 
@@ -169,8 +169,12 @@ Adding a new FB schema variant? Add a probe to this function — every parser us
 
 ### Video size probe, author-handle lookup and photo set (routes/mod.rs::resolve_and_render)
 
-`head_content_length` HEADs the video URL (~0.6s) to catch >25 MB files Discord's
-media proxy refuses to inline, running concurrently with the optional `profile.php`
+`Fetcher::video_exceeds` HEADs the video URL (~0.6s, capped at 750ms) to catch >25 MB
+files Discord's media proxy refuses to inline. fbcdn URLs also carry `bitrate` and (in
+base64 `efg`) `duration_s`: when those put the video under half the limit, the embed does
+not wait for the HEAD, which checks the estimate in the background. One estimate off by
+more than 2x turns the shortcut off until a restart, and only a HEAD can call a video
+oversized. The HEAD runs concurrently with the optional `profile.php`
 author-handle lookup and the cut-short photo-grid fetch after the account race wins.
 The video probe is skipped once the request is older than `VIDEO_PROBE_SKIP_AFTER`
 (6s) — past that the crawler budget matters more than the oversize fallback; skipping
