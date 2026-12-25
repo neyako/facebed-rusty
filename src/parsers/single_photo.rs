@@ -1,6 +1,6 @@
 use crate::error::{FacebedError, FacebedResult};
-use crate::fetch::{get_json_blocks, FetchedPage};
-use crate::jq;
+use crate::fetch::FetchedPage;
+use crate::jq::{self, Tree};
 use crate::parsers::util::{
     author_avatar_in_node, author_handle_in_node, author_id_in_node, b64_decode_ascii,
     interaction_counts_with_reaction_ids, val_str_at, value_matches_id,
@@ -18,16 +18,15 @@ pub(crate) async fn process(ctx: &ParserCtx, post_path: &str) -> FacebedResult<P
 /// Parse an already-fetched photo page. Shared with [`crate::parsers::photocom`],
 /// which lands here when a `type=3` link turns out to be a plain album photo.
 pub(crate) fn parse_page(post_path: &str, page: &FetchedPage) -> FacebedResult<ParsedPost> {
-    let html = page.document();
-    let blocks = get_json_blocks(html, true);
-    let content_node = get_content_node(&blocks).ok_or_else(|| {
+    let blocks = page.json_block_texts();
+    let content_node = get_content_node(blocks).ok_or_else(|| {
         FacebedError::parse_with(
             "Cannot process post (cn)",
             page.html.clone(),
             page.url.clone(),
         )
     })?;
-    let interaction = get_interactions_node(&blocks).ok_or_else(|| {
+    let interaction = get_interactions_node(blocks).ok_or_else(|| {
         FacebedError::parse_with(
             "Cannot process post (in)",
             page.html.clone(),
@@ -54,7 +53,7 @@ pub(crate) fn parse_page(post_path: &str, page: &FetchedPage) -> FacebedResult<P
         interaction_counts_with_reaction_ids(&interaction, &interaction_refs)?;
     let target_id = photo_id_from_path(post_path)
         .or_else(|| content_node.get("id").and_then(numeric_id_from_value));
-    let image = get_single_image(&blocks, target_id.as_deref()).ok_or_else(|| {
+    let image = get_single_image(blocks, target_id.as_deref()).ok_or_else(|| {
         FacebedError::parse_with(
             "cannot find single image",
             page.html.clone(),
@@ -83,7 +82,7 @@ pub(crate) fn parse_page(post_path: &str, page: &FetchedPage) -> FacebedResult<P
     })
 }
 
-fn get_content_node(blocks: &[Value]) -> Option<Value> {
+fn get_content_node(blocks: &[impl Tree]) -> Option<Value> {
     for bloc in blocks {
         if jq::has(bloc, &["message_preferred_body", "container_story"]) {
             return jq::first(bloc, "data").cloned();
@@ -106,10 +105,10 @@ fn longest_post_text(content_node: &Value) -> &str {
     .unwrap_or("")
 }
 
-fn get_interactions_node(blocks: &[Value]) -> Option<Value> {
+fn get_interactions_node(blocks: &[impl Tree]) -> Option<Value> {
     for bloc in blocks {
         if jq::has(bloc, &["comet_ufi_summary_and_actions_renderer"]) {
-            return Some(bloc.clone());
+            return Some(bloc.value().clone());
         }
     }
     None
@@ -209,7 +208,7 @@ fn media_image_uri(media: &Value) -> Option<String> {
     None
 }
 
-fn get_target_curr_media_image(blocks: &[Value], target_id: &str) -> Option<String> {
+fn get_target_curr_media_image(blocks: &[impl Tree], target_id: &str) -> Option<String> {
     for bloc in blocks {
         for media in jq::all(bloc, "currMedia") {
             if media
@@ -225,7 +224,7 @@ fn get_target_curr_media_image(blocks: &[Value], target_id: &str) -> Option<Stri
     None
 }
 
-fn get_fallback_curr_media_image(blocks: &[Value], target_id: Option<&str>) -> Option<String> {
+fn get_fallback_curr_media_image(blocks: &[impl Tree], target_id: Option<&str>) -> Option<String> {
     for bloc in blocks {
         for media in jq::all(bloc, "currMedia") {
             let id_allowed = target_id.is_none() || media.get("id").is_none_or(Value::is_null);
@@ -239,7 +238,7 @@ fn get_fallback_curr_media_image(blocks: &[Value], target_id: Option<&str>) -> O
     None
 }
 
-fn block_has_target_curr_media(bloc: &Value, target_id: Option<&str>) -> bool {
+fn block_has_target_curr_media(bloc: &impl Tree, target_id: Option<&str>) -> bool {
     let Some(target_id) = target_id else {
         return false;
     };
@@ -252,7 +251,7 @@ fn block_has_target_curr_media(bloc: &Value, target_id: Option<&str>) -> bool {
         })
 }
 
-fn prefetch_photo_in_block(bloc: &Value, accept: impl Fn(&str) -> bool) -> Option<String> {
+fn prefetch_photo_in_block(bloc: &impl Tree, accept: impl Fn(&str) -> bool) -> Option<String> {
     for prefetch in jq::all(bloc, "prefetch_uris_v2") {
         let Some(entries) = prefetch.as_array() else {
             continue;
@@ -266,7 +265,7 @@ fn prefetch_photo_in_block(bloc: &Value, accept: impl Fn(&str) -> bool) -> Optio
     None
 }
 
-fn get_single_image(blocks: &[Value], target_id: Option<&str>) -> Option<String> {
+fn get_single_image(blocks: &[impl Tree], target_id: Option<&str>) -> Option<String> {
     if let Some(id) = target_id {
         if let Some(uri) = get_target_curr_media_image(blocks, id) {
             return Some(uri);

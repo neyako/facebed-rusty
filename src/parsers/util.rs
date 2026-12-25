@@ -1,6 +1,6 @@
 use crate::error::FacebedError;
 use crate::fetch::profile_handle_from_url;
-use crate::jq;
+use crate::jq::{self, Tree};
 use crate::parsers::{PhotoSet, PostContext, ReactionKind};
 use serde_json::Value;
 use url::Url;
@@ -117,10 +117,11 @@ pub fn parse_timestamp(v: &Value) -> Option<i64> {
 
 /// Walk `node` and run `extract` on each object whose own `"id"` matches `target_id`.
 pub fn find_in_object_with_id<T>(
-    node: &Value,
+    node: &impl Tree,
     target_id: &str,
     extract: &impl Fn(&Value) -> Option<T>,
 ) -> Option<T> {
+    let node = node.holding(target_id)?;
     match node {
         Value::Object(map) => {
             if node
@@ -141,7 +142,7 @@ pub fn find_in_object_with_id<T>(
     }
 }
 
-pub fn contains_id(node: &Value, target_id: &str) -> bool {
+pub fn contains_id(node: &impl Tree, target_id: &str) -> bool {
     !target_id.is_empty() && find_in_object_with_id(node, target_id, &|_| Some(())).is_some()
 }
 
@@ -465,7 +466,7 @@ pub fn direct_video_link(node: &Value) -> Option<String> {
 
 /// Bug-1 fix lives here: probe the modern progressive_url shape AND the legacy
 /// browser_native_*_url shape, since FB may serve either depending on context.
-pub fn video_link_in_node(node: &Value) -> Option<String> {
+pub fn video_link_in_node(node: &impl Tree) -> Option<String> {
     // Modern: videoDeliveryResponseFragment.videoDeliveryResponseResult.progressive_urls[].progressive_url
     for fragment in jq::all(node, "videoDeliveryResponseFragment") {
         for url_obj in jq::all(fragment, "progressive_url") {
@@ -826,13 +827,7 @@ impl JsonBlockScanner {
 }
 
 pub(crate) fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-    if haystack.len() < needle.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
+    memchr::memmem::find(haystack, needle)
 }
 
 pub(crate) fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {

@@ -1,6 +1,6 @@
 use crate::error::{FacebedError, FacebedResult};
-use crate::fetch::{get_json_blocks, is_guest, EarlyFetch, FetchedPage, CANONICAL_LINK_SEL};
-use crate::jq;
+use crate::fetch::{is_guest, EarlyFetch, FetchedPage, CANONICAL_LINK_SEL};
+use crate::jq::{self, Tree};
 use crate::parsers::util::{
     author_avatar_in_node, author_handle_in_node, author_id_in_node, contains_bytes, contains_id,
     direct_video_link, find_in_object_with_id, human_format, parse_timestamp, thumbnail_in_node,
@@ -93,20 +93,19 @@ impl<'a> EarlyWatch<'a> {
         let html = String::from_utf8_lossy(prefix).into_owned();
         let url = ensure_absolute(self.post_path);
         let page = FetchedPage::from_html(url, html, self.post_path, true, false).ok()?;
-        let blocks = get_json_blocks(page.document(), true);
-        if !target_bound(&blocks, video_id) {
+        if !target_bound(page.json_block_texts(), video_id) {
             return None;
         }
-        parse_blocks(self.post_path, &page, &blocks).ok()
+        parse_page(self.post_path, &page).ok()
     }
 }
 
-/// Every field [`parse_blocks`] reads comes from an object carrying the target
+/// Every field [`parse_page`] reads comes from an object carrying the target
 /// id, so none of its page-wide fallbacks, which could pick a recommendation,
 /// is in play. Text, counts and owner come from the content node alone: a
 /// count missing there is missing on the full page too.
-fn target_bound(blocks: &[Value], video_id: &str) -> bool {
-    fn has<T>(blocks: &[Value], id: &str, extract: &impl Fn(&Value) -> Option<T>) -> bool {
+fn target_bound(blocks: &[impl Tree], video_id: &str) -> bool {
+    fn has<T>(blocks: &[impl Tree], id: &str, extract: &impl Fn(&Value) -> Option<T>) -> bool {
         blocks
             .iter()
             .any(|block| find_in_object_with_id(block, id, extract).is_some())
@@ -177,15 +176,8 @@ fn direct_creation_time(node: &Value) -> Option<i64> {
 }
 
 pub(crate) fn parse_page(post_path: &str, page: &FetchedPage) -> FacebedResult<ParsedPost> {
-    parse_blocks(post_path, page, &get_json_blocks(page.document(), true))
-}
-
-fn parse_blocks(
-    post_path: &str,
-    page: &FetchedPage,
-    blocks: &[Value],
-) -> FacebedResult<ParsedPost> {
     let target_video_id = target_video_id(post_path);
+    let blocks = page.json_block_texts();
     let content_node = get_content_node(
         blocks,
         page.document(),
@@ -254,7 +246,11 @@ fn parse_blocks(
         })
         .or_else(|| thumbnail_in_node(&content_node))
         .or_else(|| thumbnail_in_target_blocks(blocks, &video_id))
-        .or_else(|| blocks.iter().find_map(thumbnail_in_node));
+        .or_else(|| {
+            blocks
+                .iter()
+                .find_map(|bloc| thumbnail_in_node(bloc.value()))
+        });
 
     Ok(ParsedPost {
         author_name: op_name,
@@ -296,7 +292,7 @@ fn target_video_id(post_path: &str) -> Option<String> {
 }
 
 fn get_video_link(
-    blocks: &[Value],
+    blocks: &[impl Tree],
     content_node: &Value,
     target_video_id: Option<&str>,
 ) -> Option<String> {
@@ -318,22 +314,22 @@ fn get_video_link(
         .or_else(|| blocks.iter().find_map(video_link_in_node))
 }
 
-fn thumbnail_in_target_blocks(blocks: &[Value], video_id: &str) -> Option<String> {
+fn thumbnail_in_target_blocks(blocks: &[impl Tree], video_id: &str) -> Option<String> {
     if video_id.is_empty() {
         return None;
     }
     blocks
         .iter()
         .filter(|block| contains_id(block, video_id))
-        .find_map(thumbnail_in_node)
+        .find_map(|block| thumbnail_in_node(block.value()))
 }
 
 #[cfg(test)]
-fn get_op_name(blocks: &[Value], content_node: &Value, video_id: &str) -> Option<String> {
+fn get_op_name(blocks: &[impl Tree], content_node: &Value, video_id: &str) -> Option<String> {
     get_op_owner(blocks, content_node, video_id).and_then(|owner| owner_name_from_candidate(&owner))
 }
 
-fn get_op_owner(blocks: &[Value], content_node: &Value, video_id: &str) -> Option<Value> {
+fn get_op_owner(blocks: &[impl Tree], content_node: &Value, video_id: &str) -> Option<Value> {
     if let Some(owner) = direct_owner_in_object(content_node) {
         return Some(owner);
     }
@@ -351,7 +347,7 @@ fn get_op_owner(blocks: &[Value], content_node: &Value, video_id: &str) -> Optio
     if !video_id.is_empty() {
         for bloc in blocks {
             if contains_id(bloc, video_id) {
-                if let Some(owner) = owner_in_node(bloc) {
+                if let Some(owner) = owner_in_node(bloc.value()) {
                     return Some(owner);
                 }
             }
@@ -380,7 +376,7 @@ fn get_op_owner(blocks: &[Value], content_node: &Value, video_id: &str) -> Optio
 /// profile, by id, as its actor and links it. Saves the `profile.php` lookup.
 /// Matches the owner's own id: `owner_as_page` holds a second one (the Page's)
 /// that the actor does not carry.
-fn handle_by_id(blocks: &[Value], owner: &Value) -> Option<String> {
+fn handle_by_id(blocks: &[impl Tree], owner: &Value) -> Option<String> {
     let id = val_str_at(owner, "id").filter(|id| !id.is_empty())?;
     blocks
         .iter()
@@ -429,7 +425,7 @@ fn owner_name_from_candidate(owner: &Value) -> Option<String> {
 }
 
 fn get_content_node(
-    blocks: &[Value],
+    blocks: &[impl Tree],
     html: &Html,
     raw_html: &str,
     url: &str,
@@ -477,24 +473,28 @@ fn get_content_node(
     ))
 }
 
-fn target_content_node<'a>(blocks: &'a [Value], video_id: &str) -> Option<&'a Value> {
+fn target_content_node<'a>(blocks: &'a [impl Tree], video_id: &str) -> Option<&'a Value> {
     blocks.iter().find_map(|bloc| {
         result_data(bloc).filter(|data| {
             data.get("id")
                 .is_some_and(|id| value_matches_id(id, video_id))
                 && jq::has(
-                    data,
+                    *data,
                     &["comment_rendering_instance", "video_view_count_renderer"],
                 )
         })
     })
 }
 
-fn result_data(block: &Value) -> Option<&Value> {
+fn result_data(block: &impl Tree) -> Option<&Value> {
+    // Nearly every block has a `result`; the video's also has this key in it.
+    if !jq::has(block, &["video_view_count_renderer"]) {
+        return None;
+    }
     jq::first(block, "result")?.get("data")
 }
 
-fn find_creation_time(blocks: &[Value]) -> Option<i64> {
+fn find_creation_time(blocks: &[impl Tree]) -> Option<i64> {
     blocks
         .iter()
         .find_map(|node| jq::first(node, "creation_time").and_then(parse_timestamp))
@@ -510,7 +510,7 @@ mod tests {
     use crate::parsers::util::{author_avatar_in_node, author_id_in_node};
     use crate::parsers::ParsedPost;
     use scraper::Html;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     #[test]
     fn op_name_prefers_content_node_owner() {
@@ -557,7 +557,7 @@ mod tests {
 
     #[test]
     fn op_name_uses_owner_as_page_inside_content_owner() {
-        let blocks = vec![];
+        let blocks: Vec<Value> = vec![];
         let content = json!({
             "id": "123",
             "owner": {

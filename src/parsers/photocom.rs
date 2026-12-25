@@ -1,6 +1,6 @@
 use crate::error::{FacebedError, FacebedResult};
-use crate::fetch::{get_json_blocks, FetchedPage};
-use crate::jq;
+use crate::fetch::FetchedPage;
+use crate::jq::{self, Tree};
 use crate::parsers::util::{
     author_avatar_in_node, author_handle_in_node, author_id_in_node, human_format,
     top_reactions_from_feedback, val_str_at,
@@ -23,9 +23,8 @@ pub(crate) fn parse_page(post_path: &str, page: &FetchedPage) -> FacebedResult<P
 }
 
 fn parse_photocom_only(page: &FetchedPage) -> FacebedResult<Option<ParsedPost>> {
-    let html = page.document();
-    let blocks = get_json_blocks(html, true);
-    let Some(content) = get_content_node(&blocks) else {
+    let blocks = page.json_block_texts();
+    let Some(content) = get_content_node(blocks) else {
         return Ok(None);
     };
     let data = content
@@ -96,7 +95,7 @@ fn parse_photocom_only(page: &FetchedPage) -> FacebedResult<Option<ParsedPost>> 
     }))
 }
 
-fn get_content_node(blocks: &[Value]) -> Option<Value> {
+fn get_content_node(blocks: &[impl Tree]) -> Option<Value> {
     blocks.iter().find_map(|bloc| {
         if !jq::has(bloc, &["attached_comment"]) || jq::has(bloc, &["unified_reactors"]) {
             return None;
@@ -111,17 +110,17 @@ fn get_content_node(blocks: &[Value]) -> Option<Value> {
     })
 }
 
-fn reaction_count(bloc: &Value) -> Option<i64> {
+fn reaction_count(bloc: &impl Tree) -> Option<i64> {
     jq::first(bloc, "unified_reactors")?.get("count")?.as_i64()
 }
 
-fn reaction_feedback(bloc: &Value) -> Option<&Value> {
+fn reaction_feedback(bloc: &impl Tree) -> Option<&Value> {
     jq::first(bloc, "currMedia")
         .and_then(|media| media.get("attached_comment"))
         .and_then(|comment| comment.get("feedback"))
 }
 
-fn attached_image_and_url(bloc: &Value) -> Option<(String, String)> {
+fn attached_image_and_url(bloc: &impl Tree) -> Option<(String, String)> {
     let cur = jq::first(bloc, "currMedia")?;
     let image = val_str_at(cur.get("image")?, "uri")?.to_owned();
     let url = val_str_at(cur.get("attached_comment")?.get("feedback")?, "url")?.to_owned();

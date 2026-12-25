@@ -13,8 +13,8 @@
 //! ```
 
 use crate::error::{FacebedError, FacebedResult};
-use crate::fetch::{get_json_blocks, FetchedPage};
-use crate::jq;
+use crate::fetch::FetchedPage;
+use crate::jq::{self, Tree};
 use crate::parsers::util::{
     author_avatar_in_node, author_handle_in_node, author_id_in_node, val_str_at, value_matches_id,
 };
@@ -47,12 +47,11 @@ fn story_ids_from_path(post_path: &str) -> Option<(&str, &str)> {
 }
 
 fn parse_page(ctx: &ParserCtx, post_path: &str, page: &FetchedPage) -> FacebedResult<ParsedPost> {
-    let html = page.document();
-    let blocks = get_json_blocks(html, true);
+    let blocks = page.json_block_texts();
     let requested = story_ids_from_path(post_path);
     let (bucket, node) = requested
-        .and_then(|ids| find_story_bucket_and_node_for_story(&blocks, Some(ids)))
-        .or_else(|| find_story_bucket_and_node_for_story(&blocks, None))
+        .and_then(|ids| find_story_bucket_and_node_for_story(blocks, Some(ids)))
+        .or_else(|| find_story_bucket_and_node_for_story(blocks, None))
         .ok_or_else(|| {
             // No bucket = expired or login wall. Treat as NoData (24h-old stories vanish).
             FacebedError::no_data(format!(
@@ -143,7 +142,7 @@ fn story_media(media: &Value) -> Option<(Vec<String>, Vec<String>, Option<String
 /// Find the `(bucket, story_node)` pair for the requested story.
 /// First match wins — FB usually puts the relevant bucket in the largest block.
 #[cfg(test)]
-fn find_story_bucket_and_node(blocks: &[Value]) -> Option<(Value, Value)> {
+fn find_story_bucket_and_node(blocks: &[impl Tree]) -> Option<(Value, Value)> {
     find_story_bucket_and_node_for_story(blocks, None)
 }
 
@@ -160,11 +159,14 @@ fn story_node_matches_ids(node: &Value, expected_author: &str, expected_media: &
 }
 
 fn find_story_bucket_and_node_for_story(
-    blocks: &[Value],
+    blocks: &[impl Tree],
     required_ids: Option<(&str, &str)>,
 ) -> Option<(Value, Value)> {
     let mut objects = Vec::new();
     for bloc in blocks {
+        let Some(bloc) = bloc.holding("unified_stories_with_notes") else {
+            continue;
+        };
         objects.clear();
         jq::enumerate(bloc, &mut objects);
         for &bucket in &objects {

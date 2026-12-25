@@ -443,6 +443,7 @@ dependencies = [
  "chrono",
  "clap",
  "html-escape",
+ "memchr",
  "percent-encoding",
  "regex",
  "reqwest",

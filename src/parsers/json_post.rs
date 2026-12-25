@@ -3,7 +3,7 @@ use crate::fetch::{
     check_or_raise, FetchedPage, JsonBlockText, CANONICAL_LINK_SEL, OG_TITLE_SEL, OG_URL_SEL,
     PARTIAL_STREAM_DEADLINE, RESPONSE_DEADLINE,
 };
-use crate::jq;
+use crate::jq::{self, Tree};
 use crate::parsers::util::{
     contains_bytes, interaction_counts_with_reaction_ids, parse_timestamp, value_matches_id,
     JsonBlockScanner, Story,
@@ -308,7 +308,7 @@ fn get_post_json_for_page<'a>(
         // route config). The permalink target always lives in `data.node_v2` —
         // bind to it instead.
         for block in blocks {
-            let Some(bloc) = block.json() else {
+            let Some(bloc) = block.holding("node_v2") else {
                 continue;
             };
             let Some(data) = jq::first(bloc, "data") else {
@@ -544,13 +544,14 @@ fn group_handle_from_post_path(post_path: &str) -> Option<&str> {
 /// recognizes. Used to tell "Facebook served an empty shell" (no data) apart
 /// from "Facebook served the post but we failed to match it" (parser bug).
 fn page_has_post_root(blocks: &[JsonBlockText]) -> bool {
-    blocks
-        .iter()
-        .filter_map(JsonBlockText::json)
-        .any(|bloc| get_root_node(bloc).is_some())
+    blocks.iter().any(|bloc| get_root_node(bloc).is_some())
 }
 
-fn get_root_node(post_json: &Value) -> Option<&Value> {
+fn get_root_node(post_json: &impl Tree) -> Option<&Value> {
+    // Every root below is one of these; nearly every block has a `data`.
+    let post_json = post_json
+        .holding("comet_sections")
+        .or_else(|| post_json.holding("comet_ufi_summary_and_actions_renderer"))?;
     // normal: data has comet_ufi_summary..., node_v2 or node
     let data = jq::first(post_json, "data")?;
     if data.get("comet_ufi_summary_and_actions_renderer").is_some() {
