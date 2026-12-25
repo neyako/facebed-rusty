@@ -422,10 +422,11 @@ struct PostRequest<'a> {
 
 impl PostRequest<'_> {
     fn cache_key(&self) -> String {
-        self.activity_origin.map_or_else(
-            || self.path.to_owned(),
-            |origin| format!("{origin}\n{}", self.path),
-        )
+        let path = url_clean::cache_path(self.path);
+        match self.activity_origin {
+            Some(origin) => format!("{origin}\n{path}"),
+            None => path,
+        }
     }
 }
 

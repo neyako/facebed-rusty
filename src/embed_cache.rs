@@ -8,15 +8,19 @@ pub const EMBED_CACHE_TTL: Duration = Duration::from_secs(90);
 /// A post whose photo grid is still short (the set fetch failed or was
 /// skipped) is retried sooner.
 pub const PARTIAL_GALLERY_TTL: Duration = Duration::from_secs(15);
+/// How long a post that no account could see is not looked up again. Short on
+/// purpose: people fix a post's audience and paste the link again.
+pub const FAILURE_TTL: Duration = Duration::from_secs(20);
 /// Max distinct cached paths. Past this, the oldest entry is evicted on insert.
 pub const EMBED_CACHE_MAX: usize = 512;
 
 /// Rendered embeds, Activity posts and resolved share links, each kept for
-/// [`EMBED_CACHE_TTL`].
+/// [`EMBED_CACHE_TTL`], and why recent posts had no data ([`FAILURE_TTL`]).
 pub struct EmbedCache {
     embeds: TtlMap<String>,
     activity: TtlMap<ParsedPost>,
     shares: TtlMap<String>,
+    failures: TtlMap<String>,
 }
 
 impl Default for EmbedCache {
@@ -25,6 +29,7 @@ impl Default for EmbedCache {
             embeds: TtlMap::new(EMBED_CACHE_TTL, EMBED_CACHE_MAX),
             activity: TtlMap::new(EMBED_CACHE_TTL, EMBED_CACHE_MAX),
             shares: TtlMap::new(EMBED_CACHE_TTL, EMBED_CACHE_MAX),
+            failures: TtlMap::new(FAILURE_TTL, EMBED_CACHE_MAX),
         }
     }
 }
@@ -36,6 +41,14 @@ impl EmbedCache {
 
     pub fn insert_share(&mut self, path: String, resolved: String, now: Instant) {
         self.shares.insert(path, resolved, now);
+    }
+
+    pub fn get_failure(&mut self, path: &str, now: Instant) -> Option<String> {
+        self.failures.get(path, now)
+    }
+
+    pub fn insert_failure(&mut self, path: String, reason: String, now: Instant) {
+        self.failures.insert(path, reason, now);
     }
 
     pub fn get(&mut self, key: &str, now: Instant) -> Option<String> {
