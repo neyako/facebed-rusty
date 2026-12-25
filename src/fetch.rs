@@ -26,6 +26,11 @@ tokio::task_local! {
     pub static PENALIZED_ACCOUNTS: Vec<usize>;
 }
 
+/// Whether the current attempt reads as guest, i.e. without cookies.
+pub fn is_guest() -> bool {
+    matches!(ACCOUNT_OVERRIDE.try_with(|index| *index), Ok(None))
+}
+
 pub struct Fetcher {
     client: Client,
     cookies: Arc<arc_swap::ArcSwap<CookieJar>>,
@@ -462,8 +467,7 @@ impl Fetcher {
         };
         // Guests can't see most profiles; a guest miss says nothing about
         // what a cookie account would get, so don't let it shadow them.
-        let guest = is_guest();
-        if value.is_none() && guest {
+        if value.is_none() && is_guest() {
             return None;
         }
         if let Ok(mut cache) = self.profile_cache.lock() {
@@ -1368,13 +1372,6 @@ pub fn is_login_wall(html: &Html, body: &str) -> bool {
         || attr_matches(&REFRESH_META_SEL, "content", &LOGIN_META_RE)
         || (!body.contains("i18n_reaction_count")
             && (body.contains("login_data") || body.contains("useCometLogInFormQuery")))
-}
-
-/// True when this attempt carries no cookies.
-pub fn is_guest() -> bool {
-    ACCOUNT_OVERRIDE
-        .try_with(|account| account.is_none())
-        .unwrap_or(false)
 }
 
 /// Facebook sends guests the whole reel next to the login preloader. A dead
