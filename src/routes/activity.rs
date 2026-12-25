@@ -2,12 +2,12 @@
 //! `<link rel="alternate" type="application/activity+json">`.
 
 use super::dispatch::{is_share_path, ParserKind};
-use super::race::scrape_with_accounts;
+use super::race::{resolve_share, scrape_with_accounts};
 use super::{
     json_response, json_status_response, request_origin, AppState, DISCORD_RESPONSE_BUDGET,
 };
 use crate::error::FacebedError;
-use crate::fetch::resolve_share_link;
+use crate::fetch::PENALIZED_ACCOUNTS;
 use crate::parsers::ParsedPost;
 use crate::url_clean;
 use axum::extract::State;
@@ -125,8 +125,8 @@ fn start_activity(
         let result = tokio::time::timeout(
             DISCORD_RESPONSE_BUDGET,
             crate::fetch::RESPONSE_DEADLINE.scope(started + DISCORD_RESPONSE_BUDGET, async {
-                let (routed_path, kind, resolved_id) = match direct_target {
-                    Some((path, kind)) => (path, kind, None),
+                let (routed_path, kind, resolved_id, penalized) = match direct_target {
+                    Some((path, kind)) => (path, kind, None, Vec::new()),
                     None => resolve_share_activity_target(&state, &decoded_path).await?,
                 };
                 let routed_id =
@@ -147,7 +147,9 @@ fn start_activity(
                         }
                     }
                 }
-                let post = scrape_with_accounts(&state, &routed_path, kind).await?;
+                let post = PENALIZED_ACCOUNTS
+                    .scope(penalized, scrape_with_accounts(&state, &routed_path, kind))
+                    .await?;
                 Ok::<_, FacebedError>((routed_path, post, None))
             }),
         )
@@ -190,30 +192,30 @@ fn start_activity(
 async fn resolve_share_activity_target(
     state: &AppState,
     path: &str,
-) -> Result<(String, ParserKind, Option<String>), FacebedError> {
+) -> Result<(String, ParserKind, Option<String>, Vec<usize>), FacebedError> {
     let share_path = url_clean::clean_path(path);
     let cached = state
         .embed_cache
         .lock()
         .ok()
         .and_then(|mut cache| cache.get_share(&share_path, Instant::now()));
-    let resolved = match cached {
-        Some(resolved) => resolved,
+    let (resolved, penalized) = match cached {
+        Some(resolved) => (resolved, Vec::new()),
         None => {
-            let resolved = resolve_share_link(&state.ctx.fetcher, path)
-                .await?
-                .ok_or_else(|| FacebedError::no_data("share did not resolve"))?;
+            let (resolved, penalized) = resolve_share(state, path).await?;
+            let resolved =
+                resolved.ok_or_else(|| FacebedError::no_data("share did not resolve"))?;
             if let Ok(mut cache) = state.embed_cache.lock() {
                 cache.insert_share(share_path, resolved.clone(), Instant::now());
             }
-            resolved
+            (resolved, penalized)
         }
     };
     let resolved_id = crate::activity::status_id(&url_clean::ensure_absolute(&resolved));
     let cleaned = url_clean::clean_path(&resolved);
     let (routed, kind) = route_activity_path(&cleaned)
         .map_err(|_| FacebedError::no_data("unsupported share target"))?;
-    Ok((routed, kind, resolved_id))
+    Ok((routed, kind, resolved_id, penalized))
 }
 
 fn route_activity_path(path: &str) -> Result<(String, ParserKind), StatusCode> {

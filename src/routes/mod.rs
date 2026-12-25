@@ -8,7 +8,7 @@ use crate::embed::{
     format_reel_post_embed, format_timeout_embed,
 };
 use crate::error::FacebedError;
-use crate::fetch::resolve_share_link;
+use crate::fetch::PENALIZED_ACCOUNTS;
 use crate::notifier::Notifier;
 use crate::parsers::{
     comment, json_post, photocom, reels, single_photo, stories, video_watch, ParsedPost, ParserCtx,
@@ -21,7 +21,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use dispatch::{is_share_path, select_kind, strip_comment_id, ParserKind};
-use race::scrape_with_accounts_raw;
+use race::{resolve_share, scrape_with_accounts_raw};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -47,7 +47,10 @@ pub struct PendingEmbed {
 
 #[derive(Clone)]
 pub enum PendingShare {
-    Resolved(String),
+    Resolved {
+        target: String,
+        penalized: Vec<usize>,
+    },
     NotFound,
     Error(String),
     Timeout,
@@ -312,6 +315,7 @@ async fn catch_all(
 
     // share link resolve
     let mut working = path.clone();
+    let mut share_penalized = Vec::new();
     if let Some(wrapped) = url_clean::extract_share_url(&working) {
         working = wrapped;
     }
@@ -337,7 +341,10 @@ async fn catch_all(
                 rx.borrow().clone().unwrap_or(PendingShare::Timeout)
             };
             match outcome {
-                PendingShare::Resolved(resolved) => working = resolved,
+                PendingShare::Resolved { target, penalized } => {
+                    working = target;
+                    share_penalized = penalized;
+                }
                 PendingShare::NotFound => {
                     return html_response(format_error_embed(
                         &url_clean::ensure_absolute(&working),
@@ -364,16 +371,17 @@ async fn catch_all(
     };
 
     debug!(working = %working, kind = ?kind, "dispatch");
-    process_with_deadline(
-        &state,
-        PostRequest {
-            path: &working,
-            kind,
-            activity_origin: activity_origin.as_deref(),
-        },
-        started,
-    )
-    .await
+    let request = PostRequest {
+        path: &working,
+        kind,
+        activity_origin: activity_origin.as_deref(),
+    };
+    PENALIZED_ACCOUNTS
+        .scope(
+            share_penalized,
+            process_with_deadline(&state, request, started),
+        )
+        .await
 }
 
 fn request_origin(headers: &HeaderMap) -> Option<String> {
@@ -470,11 +478,8 @@ fn start_share_resolve(state: &AppState, share_path: &str, working: &str) -> Res
     let working = working.to_owned();
     tokio::spawn(async move {
         let _guard = PendingGuard::new(state.pending_shares.clone(), share_path.clone());
-        let result = tokio::time::timeout(
-            DISCORD_RESPONSE_BUDGET,
-            resolve_share_link(&state.ctx.fetcher, &working),
-        )
-        .await;
+        let result =
+            tokio::time::timeout(DISCORD_RESPONSE_BUDGET, resolve_share(&state, &working)).await;
         // Release the permit before publishing to the cache or waking callers
         // so neither a fresh cache-hit caller nor a woken waiter can hit a
         // transient 503 when acquiring its permit for `start_embed_scrape`.
@@ -488,13 +493,13 @@ fn start_share_resolve(state: &AppState, share_path: &str, working: &str) -> Res
                 );
                 PendingShare::Timeout
             }
-            Ok(Ok(Some(resolved))) => {
+            Ok(Ok((Some(target), penalized))) => {
                 if let Ok(mut cache) = state.embed_cache.lock() {
-                    cache.insert_share(share_path, resolved.clone(), Instant::now());
+                    cache.insert_share(share_path, target.clone(), Instant::now());
                 }
-                PendingShare::Resolved(resolved)
+                PendingShare::Resolved { target, penalized }
             }
-            Ok(Ok(None)) => PendingShare::NotFound,
+            Ok(Ok((None, _))) => PendingShare::NotFound,
             Ok(Err(e)) => PendingShare::Error(error_embed_body(&state, &working, e)),
         };
         drop(_guard);
@@ -539,6 +544,7 @@ fn start_embed_scrape(state: &AppState, request: PostRequest<'_>) -> Result<Embe
     // (video size probe, profile handle) stay capped by its remaining budget,
     // while the shared scrape itself gets a fresh budget from admission.
     let caller_deadline = crate::fetch::RESPONSE_DEADLINE.try_with(|d| *d).ok();
+    let penalized = PENALIZED_ACCOUNTS.try_with(Vec::clone).unwrap_or_default();
 
     tokio::spawn(async move {
         let _permit = permit;
@@ -552,8 +558,9 @@ fn start_embed_scrape(state: &AppState, request: PostRequest<'_>) -> Result<Embe
         let outcome = tokio::time::timeout(
             DISCORD_RESPONSE_BUDGET,
             crate::fetch::RESPONSE_DEADLINE.scope(deadline, async {
+                let scrape = scrape_with_accounts_raw(&state, &path, kind);
                 let (mut post, lookup_author_id, winner) =
-                    match scrape_with_accounts_raw(&state, &path, kind).await {
+                    match PENALIZED_ACCOUNTS.scope(penalized, scrape).await {
                         Ok(scraped) => scraped,
                         Err(e) => {
                             return PendingEmbed {
