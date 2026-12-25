@@ -144,6 +144,16 @@ const PROFILE_LOOKUP_BUDGET: Duration = Duration::from_millis(500);
 const PROFILE_CACHE_TTL: Duration = Duration::from_secs(3600);
 const PROFILE_MISS_TTL: Duration = Duration::from_secs(90);
 const PROFILE_CACHE_MAX: usize = 512;
+
+/// A connection that died without a FIN or RST while pooled (NAT timeout, route
+/// change) swallows every request sent on it. One idle for this long is pinged
+/// together with the next request. Longer than any pause seen in a healthy
+/// Facebook response (2.5s): a ping during one would delay hyper's adaptive
+/// window, which shares the ping slot.
+const PING_AFTER_SILENCE: Duration = Duration::from_secs(3);
+/// Closing fails every request on the connection, so this outlasts a 2s stall
+/// of the upstream, yet leaves enough of the response budget to resend.
+const PING_TIMEOUT: Duration = Duration::from_millis(2500);
 const VIDEO_HEAD_TIMEOUT: Duration = Duration::from_millis(750);
 
 /// Cap the post parser passes to [`Fetcher::fetch_until`] for a page whose
@@ -198,9 +208,8 @@ impl Fetcher {
             .gzip(true)
             .brotli(true)
             .http2_adaptive_window(true)
-            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
-            .http2_keep_alive_timeout(Duration::from_secs(10))
-            .http2_keep_alive_while_idle(true)
+            .http2_keep_alive_interval(Some(PING_AFTER_SILENCE))
+            .http2_keep_alive_timeout(PING_TIMEOUT)
             .pool_idle_timeout(Duration::from_secs(120))
             .connect_timeout(Duration::from_secs(5))
             // Generous on purpose: FB throttles some 3–6 MB pages to

@@ -1,5 +1,6 @@
 use reqwest::multipart::{Form, Part};
 use reqwest::Client;
+use std::time::Duration;
 use tracing::warn;
 
 #[derive(Clone)]
@@ -9,8 +10,11 @@ pub struct Notifier {
 }
 
 impl Notifier {
-    pub fn new(webhook: String, client: Client) -> Self {
-        Self { webhook, client }
+    /// Uses its own client: the fetcher's keepalive pings queue behind a page
+    /// upload on a slow uplink and would close the connection under it.
+    pub fn new(webhook: String) -> reqwest::Result<Self> {
+        let client = Client::builder().timeout(Duration::from_secs(15)).build()?;
+        Ok(Self { webhook, client })
     }
 
     pub fn is_enabled(&self) -> bool {
