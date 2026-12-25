@@ -15,13 +15,14 @@
 //! The tool keeps only the head tags, JSON blocks and JSON fields whose
 //! removal changes the parser's output, redacts `FIXTURE_REDACT`, strips
 //! fbcdn query strings, and refuses to write if a session token survives.
-//! Still read the file before committing it.
+//! Still read the file before committing it: a guest read (no cookies, enough
+//! for a public reel) names the fbcdn node nearest to you in every media host.
 
 use super::{
     json_post, photo_set, photocom, reels, single_photo, video_watch, ParsedPost, ParserCtx,
 };
-use crate::error::FacebedResult;
-use crate::fetch::FetchedPage;
+use crate::error::{FacebedError, FacebedResult};
+use crate::fetch::{FetchedPage, ACCOUNT_OVERRIDE};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -195,9 +196,12 @@ fn capture_fixture() {
     }));
 
     let output = |items: &[Item]| {
-        page(build(items), &path)
-            .ok()
-            .and_then(|p| describe(&kind, &path, &p))
+        // Guest scope only adds: it also accepts a reel page read without cookies.
+        ACCOUNT_OVERRIDE.sync_scope(None, || {
+            page(build(items), &path)
+                .ok()
+                .and_then(|p| describe(&kind, &path, &p))
+        })
     };
     let baseline = output(&items).expect("parser must succeed on the raw page");
     let ok = |items: &[Item]| output(items).as_ref() == Some(&baseline);
@@ -228,7 +232,10 @@ fn capture_fixture() {
     ] {
         assert!(!html.contains(token), "{token} survived minimization");
     }
-    let parsed = describe(&kind, &path, &page(html.clone(), &path).unwrap())
+    let parsed = ACCOUNT_OVERRIDE
+        .sync_scope(None, || {
+            describe(&kind, &path, &page(html.clone(), &path).unwrap())
+        })
         .expect("parser must still succeed after scrubbing");
     std::fs::write(&out, &html).unwrap();
     println!("wrote {out} ({} bytes)\n{parsed}", html.len());
@@ -253,6 +260,67 @@ fn reel_fixture() {
     assert_eq!(post.video_links.len(), 1);
     assert!(post.video_links[0].ends_with(".mp4"));
     assert!(post.thumbnail.is_some());
+}
+
+pub(super) const GUEST_REEL: &str = "reel/29488577867475196";
+
+/// A reel page read without cookies, with the login preloader Facebook puts on
+/// it (minimization drops it, the parser does not read it).
+pub(super) fn guest_reel_html() -> String {
+    include_str!("fixtures/guest_reel.html").replace(
+        "<body>",
+        r#"<body><script type="application/json" data-content-len="1151" data-sjs>{"login_data":{}}</script>"#,
+    )
+}
+
+#[test]
+fn guest_reel_fixture() {
+    let post = ACCOUNT_OVERRIDE.sync_scope(None, || {
+        parse(
+            "reel",
+            GUEST_REEL,
+            &page(guest_reel_html(), GUEST_REEL).unwrap(),
+        )
+        .unwrap()
+    });
+    assert_eq!(post.author_name, "NASA Universe");
+    assert_eq!(post.author_handle.as_deref(), Some("NASAUniverse"));
+    assert!(post
+        .text
+        .starts_with("Since it’s invisible to our eyes, how did scientists"));
+    assert_eq!(post.url, crate::url_clean::ensure_absolute(GUEST_REEL));
+    assert_eq!(post.date, 1796755012);
+    assert_eq!(
+        (
+            post.likes.as_str(),
+            post.comments.as_str(),
+            post.shares.as_str()
+        ),
+        ("167", "16", "19")
+    );
+    assert_eq!(post.video_links.len(), 1);
+    assert!(post.video_links[0].ends_with(".mp4"));
+    assert!(post.thumbnail.unwrap().contains("/944841260_"));
+}
+
+#[test]
+fn login_preloader_is_excused_only_for_a_guest_holding_the_reel() {
+    let load = |account, path| {
+        ACCOUNT_OVERRIDE.sync_scope(account, || page(guest_reel_html(), path).err())
+    };
+    assert!(load(None, GUEST_REEL).is_none());
+    // A dead cookie gets the guest page: still a login wall, so the account
+    // is penalized.
+    for (account, path) in [
+        (Some(0), GUEST_REEL),
+        (None, "reel/1589861246186915"),
+        (None, "watch?v=29488577867475196"),
+    ] {
+        assert!(matches!(
+            load(account, path),
+            Some(FacebedError::LoginWall(_))
+        ));
+    }
 }
 
 #[test]

@@ -114,8 +114,8 @@ pub(super) async fn scrape_with_accounts_raw(
 ///
 /// Guest (no cookies) is the last resort, started only after a failure:
 /// public page posts still load when the author blocked our account or the
-/// cookie went bad, but guests hit a login wall on reels, photos and groups,
-/// so it would be a useless hedge for a slow read.
+/// cookie went bad, but photos and groups may be login-walled for guests, so
+/// it would be a poor hedge for a slow read.
 ///
 /// Accounts are only penalized on account-level errors: checkpoint, rate
 /// limit, login wall. Losing a race is not evidence: private groups fail

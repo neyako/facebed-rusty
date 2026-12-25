@@ -147,7 +147,7 @@ into FB's JSON blobs.
   never turns into a photo gallery.
 - **`single_photo`** (`single_photo.rs`) — `/photo` URLs. Reads the target-bound `currMedia.image.uri` first, then falls back to the target `currMedia` block's `prefetch_uris_v2` (preserving `-1` profile photos), untargeted `currMedia`, and filtered `prefetch_uris_v2` (skipping static `rsrc.php` icons, avatars, and comment stickers).
 - **`photocom`** (`photocom.rs`) — `?type=3` image-in-comment. Adds `(💬)` suffix to author; plain album photos (`set=a.<album>`) carry no `attached_comment` and fall back to `single_photo::parse_page`.
-- **`reels`** (`reels.rs`) — short-form video. `select_content_node` matches `creation_story` with `short_form_video_context` OR `videoDeliveryResponseFragment` (modern field) OR `videoDeliveryLegacyFields` OR `playable_url`. Owner-with-name found by scanning every block (the rich owner lives in a different block from `creation_story`). Stops reading early (`EarlyReel` via `fetch_until_with`): FB generates the ~3.2 MB page while streaming it, and everything the embed reads lands in the first ~40% (~1.3s) of a ~1.8s read. Once the target's reaction block has streamed, each further block about the reel re-parses the prefix, and the read stops only when `parse_reel` succeeds with reactions, date, thumbnail and avatar all filled; otherwise it reads to the end. Matched the full-page result on 18/18 prod reels (2026-12-03). The earlier byte-marker scanner (removed 2026-08-29) stopped on markers alone and a failed parse cost a second full fetch; this one never refetches.
+- **`reels`** (`reels.rs`) — short-form video. `select_content_node` matches `creation_story` with `short_form_video_context` OR `videoDeliveryResponseFragment` (modern field) OR `videoDeliveryLegacyFields` OR `playable_url`. On a page read without cookies the story's `id` is base64, so for guests only `select_guest_story` then matches `creation_story.short_form_video_context.playback_video.id` against the requested reel. Owner-with-name found by scanning every block (the rich owner lives in a different block from `creation_story`). Stops reading early (`EarlyReel` via `fetch_until_with`): FB generates the ~3.2 MB page while streaming it, and everything the embed reads lands in the first ~40% (~1.3s) of a ~1.8s read. Once the target's reaction block has streamed, each further block about the reel re-parses the prefix, and the read stops only when `parse_reel` succeeds with reactions, date, thumbnail and avatar all filled; otherwise it reads to the end. Matched the full-page result on 18/18 prod reels (2026-12-03). The earlier byte-marker scanner (removed 2026-08-29) stopped on markers alone and a failed parse cost a second full fetch; this one never refetches.
 - **`video_watch`** (`video_watch.rs`) — `/watch` and `<page>/videos/<id>` URLs. Target-bound video, owner, thumbnail, and timestamp extraction; generic-watch-feed canonical link → `NoData`.
 - **`stories`** (`stories.rs`) — Searches blocks for `unified_stories_with_notes.edges[].node`, preferring the bucket matching the URL's `<author_id>/<media_id>`, and pulls `playable_url` (video) or `image.uri` (photo) from `attachments[0].media`. Owner from `bucket.owner.name`. Expired or login-walled story → `NoData` (24h auto-expiry).
 - **`comment`** (`comment.rs`) — `?comment_id=` permalinks. Finds the comment node by `legacy_fbid`, `comment_id=` inside url fields, or base64-decoding node `id` (`comment:<post>_<id>`). Author rendered as `Name (💬)`; media via the shared `images_from_post`/`video_link_in_node` probes. Comment not server-rendered → `NoData` `(ccn)` and routes re-dispatches the stripped path.
@@ -204,6 +204,12 @@ Checked in `FetchedPage::from_html` before a parser sees the page. A login wall 
 3. `login_data` / `useCometLogInFormQuery` in the body **and** no `i18n_reaction_count`
    (post data wins over a stray login preloader).
 
+Exception (`is_guest_reel`): Facebook sends guests a reel page that has the login
+preloader and no `i18n_reaction_count`, but the whole reel. A guest attempt accepts it
+when it holds the requested reel. A cookie account never does: a dead cookie can get
+that same guest page and must still be penalized. Comment links on a reel pass the same
+check and fall back to the reel embed.
+
 ### Multi-cookie / multi-account (cookies.rs, routes/race.rs)
 
 `CookieJar` holds a `Vec<CookieAccount>`, each with a label + entries. Header-based
@@ -222,8 +228,11 @@ carries the attempt's identity (`Some(index)` or `None` = guest).
 
 Guest (no cookies) is the last resort, started only after a failure, never as the
 slow-read hedge. From the US VPS (tested 2026-09-29) guests load public page/profile
-posts and `share/p`/`share/v` targets, but hit a login wall on reels, `photo.php` and
-group posts. It rescues posts whose author blocked our account or a dead cookie. When
+posts and `share/p`/`share/v` targets, but got the login-wall error on reels,
+`photo.php` and group posts. For reels the cause may have been our own check: read from
+Asia (2026-12-25), the page behind that error held the whole reel, and public Page reels
+now load for guests there (see Login-wall detection). Not re-tested from the US. Guest
+rescues posts whose author blocked our account or a dead cookie. When
 everything fails, `final_error` reports a cookie account's `Parse` error first so
 parser bugs still reach the webhook.
 
