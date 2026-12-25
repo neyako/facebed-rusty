@@ -111,17 +111,6 @@ impl FetchedPage {
         self.json_blocks
             .get_or_init(|| get_json_block_texts(self.document(), true))
     }
-
-    /// Reuse blocks decoded while parsing a comment's parent without cloning
-    /// their JSON trees. Later readers can rebuild the cache from the document.
-    pub fn take_json_blocks(&mut self) -> Vec<Value> {
-        self.json_blocks
-            .take()
-            .unwrap_or_else(|| get_json_block_texts(self.document(), true))
-            .into_iter()
-            .filter_map(JsonBlockText::into_json)
-            .collect()
-    }
 }
 
 /// Fallback UA when an account has no `user_agent` set in its cookie file
@@ -466,7 +455,7 @@ impl Fetcher {
         };
         // Guests can't see most profiles; a guest miss says nothing about
         // what a cookie account would get, so don't let it shadow them.
-        let guest = matches!(ACCOUNT_OVERRIDE.try_with(|index| *index), Ok(None));
+        let guest = is_guest();
         if value.is_none() && guest {
             return None;
         }

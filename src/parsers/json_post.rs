@@ -76,6 +76,29 @@ pub(crate) fn parse_fetched_post(
     parse_page(ctx, post_path, post_id.as_deref(), page).map(|draft| draft.post)
 }
 
+/// The post a comment link hangs off, read from that link's own page, in the
+/// shape [`process_draft`] returns. `None` unless exactly one story on the page
+/// carries the post's id: any other match depends on which blocks the page
+/// holds, so another read of the post could pick a different story.
+pub fn parse_comment_parent(
+    ctx: &ParserCtx,
+    post_path: &str,
+    page: &FetchedPage,
+) -> Option<(ParsedPost, Option<String>)> {
+    let post_id = extract_post_id(post_path)?;
+    let canonical_post_id = canonical_page_post_id(page.document());
+    let mut stories = posts_with_id(
+        page.json_block_texts(),
+        &post_id,
+        canonical_post_id.as_deref(),
+    );
+    if stories.next().is_none() || stories.next().is_some() {
+        return None;
+    }
+    let draft = parse_page(ctx, post_path, Some(&post_id), page).ok()?;
+    Some((draft.post, draft.unresolved_author_id))
+}
+
 fn parse_page(
     ctx: &ParserCtx,
     post_path: &str,
@@ -212,24 +235,8 @@ fn get_post_json_for_page<'a>(
 ) -> Option<&'a Value> {
     // First pass: id-aware match.
     if let Some(pid) = post_id {
-        for block in blocks {
-            let contains_candidate_id = block.text.contains(pid)
-                || canonical_post_id.is_some_and(|id| block.text.contains(id));
-            if !contains_candidate_id {
-                continue;
-            }
-            let Some(bloc) = block.json() else {
-                continue;
-            };
-            let Some(story) = get_root_node(bloc).and_then(|root| root.pointer("/content/story"))
-            else {
-                continue;
-            };
-            if story_matches_post_id(story, pid)
-                || canonical_post_id.is_some_and(|id| story_matches_post_id(story, id))
-            {
-                return Some(bloc);
-            }
+        if let Some(bloc) = posts_with_id(blocks, pid, canonical_post_id).next() {
+            return Some(bloc);
         }
 
         // Structural fallback: pfbid-style permalinks carry a URL-local pfbid
@@ -268,6 +275,24 @@ fn get_post_json_for_page<'a>(
         }
     }
     None
+}
+
+/// Blocks whose story carries the requested or the page-canonical post ID.
+fn posts_with_id<'a: 'b, 'b>(
+    blocks: &'a [JsonBlockText],
+    post_id: &'b str,
+    canonical_post_id: Option<&'b str>,
+) -> impl Iterator<Item = &'a Value> + 'b {
+    let ids = move || std::iter::once(post_id).chain(canonical_post_id);
+    blocks
+        .iter()
+        .filter(move |block| ids().any(|id| block.text.contains(id)))
+        .filter_map(JsonBlockText::json)
+        .filter(move |bloc| {
+            get_root_node(bloc)
+                .and_then(|root| root.pointer("/content/story"))
+                .is_some_and(|story| ids().any(|id| story_matches_post_id(story, id)))
+        })
 }
 
 fn story_matches_post_id(story: &Value, post_id: &str) -> bool {
@@ -489,9 +514,11 @@ mod tests {
     use super::{
         canonical_page_post_id, extract_post_id, get_post_json, get_post_json_for_page,
         get_root_node, group_handle_from_post_path, interaction_identity_candidates,
-        is_group_post_path, page_has_post_root, should_try_partial_fetch, PostBlockScanner,
+        is_group_post_path, page_has_post_root, parse_comment_parent, should_try_partial_fetch,
+        PostBlockScanner,
     };
     use crate::fetch::JsonBlockText;
+    use crate::parsers::fixtures;
     use scraper::Html;
     use serde_json::json;
 
@@ -996,5 +1023,31 @@ mod tests {
         }
 
         assert_eq!(fired_at, Some(bytes.len()));
+    }
+
+    #[test]
+    fn comment_parent_needs_exactly_one_story_with_the_posts_id() {
+        let parent = |path: &str, html: &str| {
+            let page = fixtures::page(html.to_owned(), path).unwrap();
+            parse_comment_parent(&fixtures::ctx(), path, &page)
+        };
+        let html = include_str!("fixtures/page_post.html");
+        let path = "tintucvtv24/posts/1430839855918548";
+
+        let (post, lookup_id) = parent(path, html).unwrap();
+        assert_eq!(post.author_name, "VTV24");
+        assert_eq!(lookup_id, None);
+        // Without a handle in the page, the lookup a second read would ask for.
+        let no_handle = html.replace(
+            r#""url":"https://www.facebook.com/tintucvtv24""#,
+            r#""n":0"#,
+        );
+        let (_, lookup_id) = parent(path, &no_handle).unwrap();
+        assert_eq!(lookup_id.as_deref(), Some("100069776410903"));
+
+        assert!(parent(path, &html.repeat(2)).is_none());
+        assert!(parent("tintucvtv24/posts/999", html).is_none());
+        // Matched by its place on the page only, not by id.
+        assert!(parent("tintucvtv24/posts/pfbid0abc", html).is_none());
     }
 }
