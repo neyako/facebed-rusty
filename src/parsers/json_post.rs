@@ -1,6 +1,7 @@
 use crate::error::{FacebedError, FacebedResult};
 use crate::fetch::{
-    FetchedPage, JsonBlockText, CANONICAL_LINK_SEL, OG_URL_SEL, PARTIAL_STREAM_DEADLINE,
+    check_or_raise, FetchedPage, JsonBlockText, CANONICAL_LINK_SEL, OG_TITLE_SEL, OG_URL_SEL,
+    PARTIAL_STREAM_DEADLINE, RESPONSE_DEADLINE,
 };
 use crate::jq;
 use crate::parsers::util::{
@@ -11,8 +12,18 @@ use crate::parsers::{banned_post, ParsedPost, ParserCtx};
 use crate::url_clean::{self, ensure_absolute};
 use regex::Regex;
 use serde_json::Value;
+use std::future::Future;
 use std::sync::LazyLock;
+use std::time::Duration;
+use tokio::time::Instant;
 use url::Url;
+
+/// Cap on reading a post again after an empty shell. Healthy reads finish in
+/// 1.3-2.7s.
+const SHELL_RETRY_BUDGET: Duration = Duration::from_millis(3000);
+/// Budget that must be left to read again: the cap, plus time to render and
+/// for what a share link's caller already spent resolving it.
+const SHELL_RETRY_MIN_REMAINING: Duration = Duration::from_millis(4000);
 
 struct ParsedPostDraft {
     post: ParsedPost,
@@ -30,18 +41,19 @@ pub(crate) async fn process_draft(
     let post_id = extract_post_id(post_path);
     if let Some(mode) = post_id.as_deref().and_then(partial_fetch_mode) {
         let pid = post_id.as_deref().unwrap_or_default();
-        let mut scanner = PostBlockScanner::default();
-        let page = ctx
-            .fetcher
-            .fetch_until(
-                post_path,
-                Some(PARTIAL_STREAM_DEADLINE),
-                |bytes| match mode {
-                    PartialFetchMode::PostId => scanner.found_match(bytes, pid),
-                    PartialFetchMode::PermalinkNode => scanner.found_permalink_target(bytes),
-                },
-            )
-            .await?;
+        let page = read_past_shell(post_path, || {
+            let mut scanner = PostBlockScanner::default();
+            ctx.fetcher
+                .fetch_until(
+                    post_path,
+                    Some(PARTIAL_STREAM_DEADLINE),
+                    move |bytes| match mode {
+                        PartialFetchMode::PostId => scanner.found_match(bytes, pid),
+                        PartialFetchMode::PermalinkNode => scanner.found_permalink_target(bytes),
+                    },
+                )
+        })
+        .await?;
         match parse_page(ctx, post_path, post_id.as_deref(), &page) {
             Ok(draft) => return Ok((draft.post, draft.unresolved_author_id)),
             Err(e) if page.is_partial() => {
@@ -65,6 +77,59 @@ pub(crate) async fn process_draft(
     let page = ctx.fetcher.fetch(post_path).await?;
     let draft = parse_page(ctx, post_path, post_id.as_deref(), &page)?;
     Ok((draft.post, draft.unresolved_author_id))
+}
+
+/// Read a post, once more if Facebook answered with an empty shell of a public
+/// one. To guests it does so at random; the same URL usually works a moment
+/// later. A second read that fails or is slow leaves the first page's error.
+async fn read_past_shell<F, Fut>(post_path: &str, read: F) -> FacebedResult<FetchedPage>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = FacebedResult<FetchedPage>>,
+{
+    // Scoped: a parsed page is not `Send`, so it cannot live across the second read.
+    let first_error = {
+        let page = read().await?;
+        let checked = check_or_raise(&page, post_path);
+        let in_time = RESPONSE_DEADLINE
+            .try_with(|deadline| {
+                Instant::now() + SHELL_RETRY_MIN_REMAINING <= Instant::from_std(*deadline)
+            })
+            .unwrap_or(true);
+        if !in_time || !is_public_shell(post_path, &page) {
+            return checked.map(|()| page);
+        }
+        checked.err().unwrap_or_else(|| empty_shell(post_path))
+    };
+    tracing::info!(path = %post_path, "empty shell of a public post; reading it again");
+    match tokio::time::timeout(SHELL_RETRY_BUDGET, read()).await {
+        Ok(Ok(page)) => check_or_raise(&page, post_path).map(|()| page),
+        _ => Err(first_error),
+    }
+}
+
+fn empty_shell(post_path: &str) -> FacebedError {
+    FacebedError::no_data(format!("facebook served an empty shell for {post_path}"))
+}
+
+/// True for a page read to its end whose head names a post that its body does
+/// not carry. Group posts are left out: a gated group's page may name the post
+/// too, and there a second read would only delay the error.
+fn is_public_shell(post_path: &str, page: &FetchedPage) -> bool {
+    if page.is_partial() || is_group_post_path(post_path) {
+        return false;
+    }
+    let head = |selector| {
+        page.document()
+            .select(selector)
+            .next()
+            .and_then(|tag| tag.value().attr("content"))
+    };
+    head(&OG_TITLE_SEL).is_some_and(|title| !title.is_empty())
+        && head(&OG_URL_SEL)
+            .and_then(canonical_story_post_id)
+            .is_some()
+        && !page_has_post_root(page.json_block_texts())
 }
 
 pub(crate) fn parse_fetched_post(
@@ -114,9 +179,7 @@ fn parse_page(
         // hydration shell (gated group, throttled variant). No data, not a
         // parser bug — don't page the webhook with 5 MB of shell HTML.
         if !page_has_post_root(blocks) {
-            return Err(FacebedError::no_data(format!(
-                "facebook served an empty shell for {post_path}"
-            )));
+            return Err(empty_shell(post_path));
         }
         return Err(FacebedError::parse_with(
             "cannot find post json",
@@ -327,6 +390,7 @@ fn should_try_partial_fetch(post_id: Option<&str>) -> bool {
 /// Numeric ids stop on the post's own engagement block; pfbid tokens never
 /// appear verbatim in the story block (URL-local token), so stop on the
 /// permalink target (`node_v2`) block instead.
+#[derive(Clone, Copy)]
 enum PartialFetchMode {
     PostId,
     PermalinkNode,
@@ -514,13 +578,115 @@ mod tests {
     use super::{
         canonical_page_post_id, extract_post_id, get_post_json, get_post_json_for_page,
         get_root_node, group_handle_from_post_path, interaction_identity_candidates,
-        is_group_post_path, page_has_post_root, parse_comment_parent, should_try_partial_fetch,
-        PostBlockScanner,
+        is_group_post_path, page_has_post_root, parse_comment_parent, read_past_shell,
+        should_try_partial_fetch, PostBlockScanner,
     };
-    use crate::fetch::JsonBlockText;
+    use crate::error::{FacebedError, FacebedResult};
+    use crate::fetch::{FetchedPage, JsonBlockText, RESPONSE_DEADLINE};
     use crate::parsers::fixtures;
     use scraper::Html;
     use serde_json::json;
+    use std::cell::Cell;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    const PAGE_POST: &str =
+        "tintucvtv24/posts/pfbid0ugtJjQkwRG3twcscqFMkNieT8KdwBAtnXDX7QRpPCmmyUaaZirgEnVQ34WeFPWDBl";
+    const SHELL_HTML: &str = include_str!("fixtures/post_shell.html");
+    const POST_HTML: &str = include_str!("fixtures/page_post.html");
+    /// What a shell without the tags that name a public post looks like.
+    const NAMELESS_SHELL_HTML: &str = "<html><head><title>Facebook</title></head></html>";
+
+    enum Read {
+        Page(&'static str),
+        RateLimited,
+        Hangs,
+    }
+
+    /// Run `read_past_shell` over scripted reads of 500ms each with `budget`
+    /// left. Returns whether it got the post, the read count and the time taken.
+    async fn read_script(
+        path: &str,
+        budget: Duration,
+        script: &[Read],
+    ) -> (FacebedResult<bool>, usize, Duration) {
+        let reads = Cell::new(0);
+        let started = Instant::now();
+        let result = RESPONSE_DEADLINE
+            .scope(
+                (started + budget).into_std(),
+                read_past_shell(path, || {
+                    let read = &script[reads.replace(reads.get() + 1)];
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        let html = match read {
+                            Read::Page(html) => (*html).to_owned(),
+                            Read::RateLimited => return Err(FacebedError::rate_limited(None)),
+                            Read::Hangs => std::future::pending().await,
+                        };
+                        Ok(FetchedPage::parse(
+                            path.to_owned(),
+                            html,
+                            path,
+                            false,
+                            false,
+                        ))
+                    }
+                }),
+            )
+            .await;
+        (
+            result.map(|page| page_has_post_root(page.json_block_texts())),
+            reads.get(),
+            started.elapsed(),
+        )
+    }
+
+    const FULL_BUDGET: Duration = Duration::from_millis(8500);
+
+    #[tokio::test(start_paused = true)]
+    async fn public_shell_is_read_again() {
+        let script = [Read::Page(SHELL_HTML), Read::Page(POST_HTML)];
+        let (result, reads, _) = read_script(PAGE_POST, FULL_BUDGET, &script).await;
+        assert!(result.unwrap());
+        assert_eq!(reads, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn post_is_read_once() {
+        let script = [Read::Page(POST_HTML)];
+        let (result, reads, _) = read_script(PAGE_POST, FULL_BUDGET, &script).await;
+        assert!(result.unwrap());
+        assert_eq!(reads, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_second_read_keeps_the_shell_error() {
+        for (second, max_ms) in [
+            (Read::Page(SHELL_HTML), 1000),
+            (Read::RateLimited, 1000),
+            (Read::Hangs, 3500),
+        ] {
+            let script = [Read::Page(SHELL_HTML), second];
+            let (result, reads, took) = read_script(PAGE_POST, FULL_BUDGET, &script).await;
+            assert!(matches!(result, Err(FacebedError::LoginWall(_))));
+            assert_eq!(reads, 2);
+            assert!(took <= Duration::from_millis(max_ms + 10), "{took:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shell_is_not_read_again_without_a_named_page_post_or_time() {
+        for (path, budget_ms, html) in [
+            (PAGE_POST, 8500, NAMELESS_SHELL_HTML),
+            ("groups/1/posts/2/", 8500, SHELL_HTML),
+            (PAGE_POST, 4400, SHELL_HTML),
+        ] {
+            let budget = Duration::from_millis(budget_ms);
+            let (_, reads, _) = read_script(path, budget, &[Read::Page(html)]).await;
+            assert_eq!(reads, 1, "{path} {budget_ms}");
+        }
+    }
 
     fn post_block(story_url: &str, marker: &str) -> JsonBlockText {
         JsonBlockText::new(

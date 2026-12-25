@@ -68,27 +68,34 @@ impl FetchedPage {
         partial: bool,
         deadline_cut: bool,
     ) -> FacebedResult<Self> {
+        let page = Self::parse(url, html, post_path, partial, deadline_cut);
+        check_or_raise(&page, post_path)?;
+        Ok(page)
+    }
+
+    pub fn parse(
+        url: String,
+        html: String,
+        post_path: &str,
+        partial: bool,
+        deadline_cut: bool,
+    ) -> Self {
         let parse_started = Instant::now();
         let document = Html::parse_document(&html);
-        let parse_ms = parse_started.elapsed().as_millis();
-        let page = Self {
+        tracing::debug!(
+            path = %post_path,
+            partial,
+            parse_ms = parse_started.elapsed().as_millis(),
+            "facebook html parsed"
+        );
+        Self {
             url,
             html,
             document,
             partial,
             deadline_cut,
             json_blocks: OnceLock::new(),
-        };
-        let probe_started = Instant::now();
-        check_or_raise(&page, post_path)?;
-        tracing::debug!(
-            path = %post_path,
-            partial,
-            parse_ms,
-            probe_ms = probe_started.elapsed().as_millis(),
-            "facebook html parsed"
-        );
-        Ok(page)
+        }
     }
 
     pub fn document(&self) -> &Html {
@@ -535,7 +542,8 @@ impl Fetcher {
     /// downloaded prefix contains enough data for the caller. If it never
     /// matches, this behaves like [`fetch`], except that with `cut_after` the
     /// read is abandoned that long into the body (see
-    /// [`FetchedPage::was_cut_by_deadline`]).
+    /// [`FetchedPage::was_cut_by_deadline`]). Unlike [`fetch`] it does not
+    /// reject login walls, so the caller must run [`check_or_raise`].
     pub async fn fetch_until<F>(
         &self,
         post_path: &str,
@@ -551,13 +559,13 @@ impl Fetcher {
             })
             .await?;
         let html = String::from_utf8_lossy(&body).into_owned();
-        FetchedPage::from_html(
+        Ok(FetchedPage::parse(
             url,
             html,
             post_path,
             early.is_some() || deadline_cut,
             deadline_cut,
-        )
+        ))
     }
 
     /// Streaming fetch that lets the stop hook parse and return a completed
@@ -1314,7 +1322,7 @@ static JSON_SCRIPT_SEL: LazyLock<Selector> = LazyLock::new(|| {
 });
 pub(crate) static OG_URL_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse(r#"meta[property="og:url"]"#).unwrap());
-static OG_TITLE_SEL: LazyLock<Selector> =
+pub static OG_TITLE_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse(r#"meta[property="og:title"]"#).unwrap());
 static TITLE_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse("title").unwrap());
 
