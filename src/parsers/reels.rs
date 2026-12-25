@@ -1,5 +1,5 @@
 use crate::error::{FacebedError, FacebedResult};
-use crate::fetch::{get_json_blocks, EarlyFetch, FetchedPage};
+use crate::fetch::{get_json_blocks, is_guest, EarlyFetch, FetchedPage};
 use crate::jq;
 use crate::parsers::util::{
     author_avatar_in_node, author_handle_in_node, author_id_in_node, contains_bytes, contains_id,
@@ -9,6 +9,11 @@ use crate::parsers::util::{
 use crate::parsers::{banned_post, ParsedPost, ParserCtx};
 use serde_json::Value;
 use std::collections::HashSet;
+
+/// A fixed path, not a `jq` search: recommended reels on the same page carry a
+/// `playback_video` too (guest pages, 2026-12-25). TODO: recheck if Facebook
+/// moves it.
+const PLAYBACK_VIDEO: &str = "/short_form_video_context/playback_video";
 
 struct SelectedContentNode {
     media: Value,
@@ -120,7 +125,9 @@ pub(crate) fn parse_reel(
     let blocks = get_json_blocks(html, true);
 
     let target_video_id = reel_id_from_path(post_path);
-    let selected = match select_content_node(&blocks, target_video_id) {
+    let selected = match select_content_node(&blocks, target_video_id)
+        .or_else(|| select_guest_story(&blocks, target_video_id?))
+    {
         Some(selected) => selected,
         None => {
             // Deep-dive shells SSR a feed aggregate around a different
@@ -271,6 +278,34 @@ fn select_content_node(
         }
     }
     None
+}
+
+/// Guests only: on a cookie page this could match before the richer story has
+/// streamed, and [`EarlyReel`] would stop on a poorer embed.
+fn select_guest_story(blocks: &[Value], video_id: &str) -> Option<SelectedContentNode> {
+    if !is_guest() {
+        return None;
+    }
+    let story = blocks
+        .iter()
+        .find_map(|block| guest_story(block, video_id))?;
+    let video = story.pointer(PLAYBACK_VIDEO)?;
+    Some(selected_content(
+        video.clone(),
+        story.clone(),
+        Some(video_id),
+    ))
+}
+
+/// The requested reel's story on a page read without cookies. Its `id` is
+/// base64 there, so match the video it plays.
+pub fn guest_story<'a>(block: &'a Value, video_id: &str) -> Option<&'a Value> {
+    jq::all(block, "creation_story").into_iter().find(|story| {
+        story
+            .pointer(PLAYBACK_VIDEO)
+            .and_then(|video| video.get("id"))
+            .is_some_and(|id| crate::parsers::util::value_matches_id(id, video_id))
+    })
 }
 
 fn selected_content(
@@ -479,7 +514,7 @@ fn has_comment_renderer(candidate: &Value) -> bool {
             .is_some()
 }
 
-fn reel_id_from_path(post_path: &str) -> Option<&str> {
+pub fn reel_id_from_path(post_path: &str) -> Option<&str> {
     let path = post_path
         .split_once('?')
         .map_or(post_path, |(path, _)| path)
@@ -737,8 +772,9 @@ mod tests {
     use super::{
         find_avatar_for_author_id, find_message_text, find_owner_with_name, find_video_link,
         get_reaction_counts, is_deep_dive_shell, owner_has_name, reel_id_from_path,
-        select_content_node,
+        select_content_node, select_guest_story,
     };
+    use crate::fetch::ACCOUNT_OVERRIDE;
     use crate::parsers::util::{author_avatar_in_node, author_id_in_node, contains_id, val_str_at};
     use serde_json::{json, Value};
 
@@ -1836,6 +1872,44 @@ mod tests {
 
         assert!(stopped_at < html.len());
         assert_eq!(format!("{early_post:?}"), format!("{full:?}"));
+    }
+
+    #[test]
+    fn early_stop_on_streamed_guest_page_matches_full_read() {
+        use crate::parsers::fixtures::{ctx, guest_reel_html, page, GUEST_REEL};
+        let html = guest_reel_html();
+        let ctx = ctx();
+        ACCOUNT_OVERRIDE.sync_scope(None, || {
+            let full = page(html.clone(), GUEST_REEL).unwrap();
+            let full = super::parse_reel(&ctx, GUEST_REEL, &full).unwrap();
+            let mut early = super::EarlyReel::new(GUEST_REEL);
+            let early_post = (1..html.len())
+                .find_map(|len| early.try_complete(&ctx, &html.as_bytes()[..len]))
+                .expect("a complete reel stops before the end of the page");
+            assert_eq!(format!("{early_post:?}"), format!("{full:?}"));
+        });
+    }
+
+    #[test]
+    fn guest_story_matches_only_the_requested_reel_and_only_for_guests() {
+        let story = |video_id: &str, text: &str| {
+            json!({"video": {"creation_story": {
+                "id": "UzpfSTE6Vks6MQ==",
+                "message": {"text": text},
+                "short_form_video_context": {"playback_video": {"id": video_id}}
+            }}})
+        };
+        // "123" also appears inside the recommendation's longer id.
+        let blocks = [story("1234", "RECOMMENDED"), story("123", "TARGET")];
+        let select =
+            |account, id| ACCOUNT_OVERRIDE.sync_scope(account, || select_guest_story(&blocks, id));
+
+        let selected = select(None, "123").expect("the requested reel is on the page");
+        assert_eq!(selected.context["message"]["text"], "TARGET");
+        assert_eq!(selected.media["id"], "123");
+        assert!(select(None, "12").is_none());
+        assert!(select(Some(0), "123").is_none());
+        assert!(select_content_node(&blocks, Some("123")).is_none());
     }
 
     #[test]

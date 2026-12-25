@@ -1,6 +1,7 @@
 use crate::cookies::CookieJar;
 use crate::error::{FacebedError, FacebedResult};
 use crate::jq;
+use crate::parsers::reels;
 use crate::ttl_map::TtlMap;
 use crate::url_clean::{ensure_absolute, is_facebook_media_host, is_facebook_page_host};
 use regex::Regex;
@@ -1253,8 +1254,29 @@ pub fn is_login_wall(html: &Html, body: &str) -> bool {
             && (body.contains("login_data") || body.contains("useCometLogInFormQuery")))
 }
 
+/// True when this attempt carries no cookies.
+pub fn is_guest() -> bool {
+    ACCOUNT_OVERRIDE
+        .try_with(|account| account.is_none())
+        .unwrap_or(false)
+}
+
+/// Facebook sends guests the whole reel next to the login preloader. A dead
+/// cookie can get the same page and must stay a login wall, or its account is
+/// never cooled down or reported.
+fn is_guest_reel(page: &FetchedPage, post_path: &str) -> bool {
+    is_guest()
+        && reels::reel_id_from_path(post_path).is_some_and(|video_id| {
+            page.json_block_texts()
+                .iter()
+                .filter(|block| block.text.contains("playback_video"))
+                .filter_map(JsonBlockText::json)
+                .any(|block| reels::guest_story(block, video_id).is_some())
+        })
+}
+
 pub fn check_or_raise(page: &FetchedPage, post_path: &str) -> FacebedResult<()> {
-    if is_login_wall(page.document(), &page.html) {
+    if is_login_wall(page.document(), &page.html) && !is_guest_reel(page, post_path) {
         return Err(FacebedError::LoginWall(format!(
             "Facebook served a login wall for {post_path} - content requires authentication"
         )));
