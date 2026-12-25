@@ -24,7 +24,7 @@ src/
                           enough; posts also cap it at PARTIAL_STREAM_DEADLINE (4.5s)
                           and flag cut prefixes via FetchedPage::was_cut_by_deadline
   jq.rs                   recursive Value walker (first/all/has/enumerate)
-  notifier.rs             Discord webhook, fire-and-forget tokio::spawn
+  notifier.rs             Discord webhook on its own client, fire-and-forget tokio::spawn
   routes/
     mod.rs                router, catch-all embed handler, scrape-and-render, error responses
     dispatch.rs           path rewrites + parser choice (`route`), ParserKind, affinity scope key
@@ -260,6 +260,21 @@ within 3s (a slow re-read can never overtake the original on the same page; wait
 for it only delayed private-group errors to ~7.7s). Only healthy accounts hedge;
 nothing starts with less than `ATTEMPT_MIN_REMAINING` (3s) of budget left. `fetch::ACCOUNT_OVERRIDE`
 carries the attempt's identity (`Some(index)` or `None` = guest).
+
+A connection that dies before or during the response (`is_dropped_connection`) says
+nothing about the post or the account, so the same identity is sent once more on a new
+connection, at most once per post and only with `ATTEMPT_MIN_REMAINING` left. HTTP
+statuses, refused connections and connect timeouts are not resent.
+
+A pooled connection can also die silently. One idle for 3s or more (`PING_AFTER_SILENCE`)
+is pinged together with the next request and closed when no pong arrives within 2.5s
+(`PING_TIMEOUT`), which leaves time to resend. Facebook answered pings within 0.4s even
+while a page paused, and healthy pages pause for up to 2.5s, so a page being read is
+normally never pinged: with 1s, the pings delayed hyper's adaptive window (they share a
+slot) and could close a slow but live connection too late to resend. A connection that
+goes silent mid-page is therefore not rescued. Idle connections are not pinged; Facebook
+closes them cleanly after about a minute. The webhook client in `notifier.rs` is separate
+and does not ping: a page upload fills a slow uplink, and the ping behind it would time out.
 
 Guest (no cookies) is the last resort, started only after a failure, never as the
 slow-read hedge. From the US VPS (tested 2026-09-29) guests load public page/profile

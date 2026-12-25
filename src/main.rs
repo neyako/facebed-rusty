@@ -106,7 +106,7 @@ async fn run() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let notifier = Notifier::new(config.notifier_webhook.clone(), fetcher.client().clone());
+    let notifier = Notifier::new(config.notifier_webhook.clone())?;
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
     let config = Arc::new(ArcSwap::from_pointee(config));
 

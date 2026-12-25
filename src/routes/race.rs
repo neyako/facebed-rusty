@@ -133,6 +133,9 @@ pub(super) async fn scrape_with_accounts_raw(
 /// cookie went bad, but photos and groups may be login-walled for guests, so
 /// it would be a poor hedge for a slow read.
 ///
+/// The first attempt whose connection drops is sent again as the same identity
+/// (see [`is_dropped_connection`]), at most once per post.
+///
 /// Accounts are only penalized on account-level errors: checkpoint, rate
 /// limit, login wall. Losing a race is not evidence: private groups fail
 /// everywhere, slow-drips are transient, and "not a member of this group" is
@@ -215,6 +218,7 @@ where
     let mut failed: Option<(Option<usize>, FacebedError)> = None;
     let mut penalized = PENALIZED_ACCOUNTS.try_with(Vec::clone).unwrap_or_default();
     let mut unseen_by_all = true;
+    let mut resent = false;
 
     loop {
         let cooled = |i: usize| state.ctx.fetcher.cookies().load().in_cooldown(i);
@@ -292,14 +296,20 @@ where
                             _ => false,
                         };
                         solo_hedge = false;
-                        if !is_retryable(&e) {
+                        let resend = !resent && is_dropped_connection(&e);
+                        if !resend && !is_retryable(&e) {
                             queue.clear();
                             guest_fallback = false;
                         }
                         failed = Some(error_to_report(failed.take(), (identity, e)));
-                        let next = queue.pop_front().or_else(|| {
-                            std::mem::take(&mut guest_fallback).then_some(None)
-                        });
+                        let next = if resend {
+                            resent = true;
+                            Some(identity)
+                        } else {
+                            queue.pop_front().or_else(|| {
+                                std::mem::take(&mut guest_fallback).then_some(None)
+                            })
+                        };
                         if let Some(next) = next {
                             if TokioInstant::now() <= last_start {
                                 spawn(&mut tasks, next, None);
@@ -393,6 +403,19 @@ fn is_retryable(e: &FacebedError) -> bool {
         | FacebedError::RateLimited { .. }
         | FacebedError::Checkpointed => true,
         FacebedError::Http(err) => err.is_timeout() || err.is_connect() || err.is_decode(),
+    }
+}
+
+/// An established connection died before or during the response. That says
+/// nothing about the post or the identity, so the same request is sent once
+/// more, on a new connection. Failing to connect at all is not included: the
+/// connect timeout alone would use up the rest of the budget.
+fn is_dropped_connection(e: &FacebedError) -> bool {
+    match e {
+        FacebedError::Http(err) => {
+            !err.is_connect() && (err.is_request() || err.is_body() || err.is_decode())
+        }
+        _ => false,
     }
 }
 
@@ -580,6 +603,16 @@ mod tests {
         }
     }
 
+    fn one_account_state() -> AppState {
+        let state = test_state();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cookies.json");
+        std::fs::write(&path, r#"[{"name":"c_user","value":"1"}]"#).unwrap();
+        let jar = crate::cookies::CookieJar::load(&path).unwrap();
+        state.ctx.fetcher.cookies().store(Arc::new(jar));
+        state
+    }
+
     /// One account: its first read is cut at 4.8s, the 3s re-read takes
     /// `reread_ms` and succeeds, guest (started on the failure) hits a login
     /// wall. Returns the outcome, the race duration, and the attempt count.
@@ -593,15 +626,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
 
-        let state = test_state();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cookies.json");
-        std::fs::write(&path, r#"[{"name":"c_user","value":"1"}]"#).unwrap();
-        state
-            .ctx
-            .fetcher
-            .cookies()
-            .store(Arc::new(crate::cookies::CookieJar::load(&path).unwrap()));
+        let state = one_account_state();
         let calls = Arc::new(AtomicUsize::new(0));
         let attempt = |identity: Option<usize>| {
             let call = calls.fetch_add(1, Ordering::SeqCst);
@@ -673,13 +698,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn cooled_account_is_never_reread() {
-        let state = test_state();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cookies.json");
-        std::fs::write(&path, r#"[{"name":"c_user","value":"1"}]"#).unwrap();
-        let jar = crate::cookies::CookieJar::load(&path).unwrap();
-        jar.mark_failed(0);
-        state.ctx.fetcher.cookies().store(Arc::new(jar));
+        let state = one_account_state();
+        state.ctx.fetcher.cookies().load().mark_failed(0);
         assert_eq!(
             identities_tried(&state, vec![Some(0)]).await,
             vec![Some(0), None]
@@ -801,6 +821,106 @@ mod tests {
         // Out of time after three 2s attempts: account 3 and guest never ran.
         let many = [Some(0), Some(1), Some(2), Some(3)];
         assert_eq!(attempts_on_repeat(2000, &many, no_data).await.0, 3);
+    }
+
+    /// The error of a request whose server sends `response` and hangs up.
+    async fn dropped_after(response: &'static str) -> FacebedError {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert_ne!(socket.read(&mut [0; 1024]).await.unwrap(), 0);
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let read = async { reqwest::get(url).await?.text().await };
+        read.await.unwrap_err().into()
+    }
+
+    async fn dropped_before_headers() -> FacebedError {
+        dropped_after("").await
+    }
+
+    async fn dropped_mid_body() -> FacebedError {
+        dropped_after("HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\npart").await
+    }
+
+    /// Attempts fail with `errors` in turn, each after `delay_ms`, then
+    /// succeed. Returns the identities tried and the outcome.
+    async fn race_failing_with(
+        state: &AppState,
+        order: Vec<Option<usize>>,
+        delay_ms: u64,
+        errors: Vec<FacebedError>,
+    ) -> (
+        Vec<Option<usize>>,
+        Result<(ParsedPost, Option<usize>), FacebedError>,
+    ) {
+        tokio::time::pause();
+        let tried = std::sync::Mutex::new(Vec::new());
+        let errors = std::sync::Mutex::new(errors.into_iter());
+        let attempt = |identity: Option<usize>| {
+            tried.lock().unwrap().push(identity);
+            let error = errors.lock().unwrap().next();
+            async move {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                error.map_or_else(|| Ok(activity_post()), Err)
+            }
+        };
+        let path = "groups/1/posts/2/";
+        let result =
+            super::race_identities(state, path, ParserKind::JsonPost, None, order, attempt).await;
+        tokio::time::resume();
+        (tried.into_inner().unwrap(), result)
+    }
+
+    #[tokio::test]
+    async fn dropped_connection_is_resent_as_the_same_identity() {
+        for error in [dropped_before_headers().await, dropped_mid_body().await] {
+            let state = one_account_state();
+            let (tried, result) = race_failing_with(&state, vec![Some(0)], 400, vec![error]).await;
+            assert_eq!(tried, vec![Some(0), Some(0)]);
+            assert_eq!(result.unwrap().1, Some(0));
+            assert!(!state.ctx.fetcher.cookies().load().in_cooldown(0));
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_connection_is_resent_only_once() {
+        let errors = vec![dropped_before_headers().await, dropped_mid_body().await];
+        let (tried, result) = race_failing_with(&test_state(), vec![None], 400, errors).await;
+        assert_eq!(tried, vec![None, None]);
+        assert!(matches!(result, Err(FacebedError::Http(_))));
+
+        let state = one_account_state();
+        let errors = vec![dropped_mid_body().await, dropped_mid_body().await];
+        let (tried, _) = race_failing_with(&state, vec![Some(0)], 400, errors).await;
+        assert_eq!(tried, vec![Some(0), Some(0), None]);
+        assert!(!state.ctx.fetcher.cookies().load().in_cooldown(0));
+    }
+
+    #[tokio::test]
+    async fn dropped_connection_is_not_resent_without_time_left() {
+        let errors = vec![dropped_mid_body().await];
+        let (tried, _) = race_failing_with(&test_state(), vec![None], 5600, errors).await;
+        assert_eq!(tried, vec![None]);
+    }
+
+    #[tokio::test]
+    async fn refused_connections_and_http_statuses_are_not_resent() {
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let refused = reqwest::get(url).await.unwrap_err();
+        let mut response = axum::http::Response::new("");
+        *response.status_mut() = axum::http::StatusCode::BAD_GATEWAY;
+        let status = reqwest::Response::from(response).error_for_status();
+        for error in [refused, status.unwrap_err()] {
+            let errors = vec![error.into()];
+            let (tried, _) = race_failing_with(&test_state(), vec![None], 400, errors).await;
+            assert_eq!(tried, vec![None]);
+        }
     }
 
     #[test]

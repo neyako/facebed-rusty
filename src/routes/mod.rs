@@ -932,7 +932,7 @@ pub(crate) mod test_support {
             crate::cookies::CookieJar::empty(),
         ));
         let fetcher = Arc::new(crate::fetch::Fetcher::new(cookies).expect("test fetcher"));
-        let notifier = crate::notifier::Notifier::new(String::new(), fetcher.client().clone());
+        let notifier = crate::notifier::Notifier::new(String::new()).expect("test notifier");
         let ctx = Arc::new(crate::parsers::ParserCtx { fetcher, config });
 
         AppState {
