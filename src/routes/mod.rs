@@ -751,9 +751,9 @@ async fn run_parser(
 }
 
 /// Discord's media proxy refuses to inline videos larger than ~25 MB, leaving
-/// the user with an empty player. We HEAD the first video URL and, if FB
-/// advertises a content length over this limit, fall back to a thumbnail +
-/// caption + link embed instead of an `og:video`.
+/// the user with an empty player. When the first video is over this limit
+/// (`Fetcher::video_exceeds`), fall back to a thumbnail + caption + link embed
+/// instead of an `og:video`.
 const DISCORD_VIDEO_BYTE_LIMIT: u64 = 25 * 1024 * 1024;
 
 fn render(post: &ParsedPost, tz: i32, request: PostRequest<'_>) -> String {
@@ -770,7 +770,7 @@ fn render(post: &ParsedPost, tz: i32, request: PostRequest<'_>) -> String {
     }
 }
 
-/// Resolve an optional author vanity handle, probe video Content-Length and
+/// Resolve an optional author vanity handle, check the video size and
 /// fetch a cut-short photo grid concurrently so they never stack serially.
 async fn resolve_and_render(
     state: &AppState,
@@ -812,7 +812,13 @@ async fn resolve_and_render(
     };
     let size_fut = async {
         match probe_url {
-            Some(video_url) => state.ctx.fetcher.head_content_length(video_url).await,
+            Some(video_url) => {
+                state
+                    .ctx
+                    .fetcher
+                    .video_exceeds(video_url, DISCORD_VIDEO_BYTE_LIMIT)
+                    .await
+            }
             None => None,
         }
     };
@@ -826,7 +832,7 @@ async fn resolve_and_render(
         race::missing_photos(state, photo_set.as_deref(), winner),
     );
 
-    let (resolved_handle, size, photos) = tokio::join!(handle_fut, size_fut, photos_fut);
+    let (resolved_handle, oversized, photos) = tokio::join!(handle_fut, size_fut, photos_fut);
     if let Some(handle) = resolved_handle {
         post.author_handle = Some(handle);
     }
@@ -835,7 +841,7 @@ async fn resolve_and_render(
     if !probes_video {
         return render(post, tz, request);
     }
-    let Some(size) = size else {
+    let Some(oversized) = oversized else {
         // Server didn't advertise Content-Length — assume it's fine and let
         // Discord try. Better to attempt the inline than silently downgrade
         // every video where FB omits the header.
@@ -845,12 +851,11 @@ async fn resolve_and_render(
         );
         return render(post, tz, request);
     };
-    if size <= DISCORD_VIDEO_BYTE_LIMIT {
+    if !oversized {
         return render(post, tz, request);
     }
     debug!(
         url = %post.url,
-        bytes = size,
         limit = DISCORD_VIDEO_BYTE_LIMIT,
         "video oversized for Discord media proxy — falling back to thumbnail embed"
     );

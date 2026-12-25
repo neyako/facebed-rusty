@@ -112,6 +112,7 @@ pub(crate) fn parse_page(post_path: &str, page: &FetchedPage) -> FacebedResult<P
         )
     })?;
     let op_name = owner_name_from_candidate(&owner).unwrap_or_default();
+    let author_handle = author_handle_in_node(&owner).or_else(|| handle_by_id(&blocks, &owner));
     let text = content_node
         .pointer("/title/text")
         .and_then(|v| v.as_str())
@@ -155,7 +156,7 @@ pub(crate) fn parse_page(post_path: &str, page: &FetchedPage) -> FacebedResult<P
     Ok(ParsedPost {
         author_name: op_name,
         author_id: author_id_in_node(&owner),
-        author_handle: author_handle_in_node(&owner),
+        author_handle,
         author_avatar_url: author_avatar_in_node(&owner),
         context: None,
         text,
@@ -272,6 +273,17 @@ fn get_op_owner(blocks: &[Value], content_node: &Value, video_id: &str) -> Optio
     None
 }
 
+/// The owner node has no profile link, but the video's story names the same
+/// profile, by id, as its actor and links it. Saves the `profile.php` lookup.
+/// Matches the owner's own id: `owner_as_page` holds a second one (the Page's)
+/// that the actor does not carry.
+fn handle_by_id(blocks: &[Value], owner: &Value) -> Option<String> {
+    let id = val_str_at(owner, "id").filter(|id| !id.is_empty())?;
+    blocks
+        .iter()
+        .find_map(|bloc| find_in_object_with_id(bloc, id, &author_handle_in_node))
+}
+
 fn owner_in_node(node: &Value) -> Option<Value> {
     for key in ["video_owner", "owner", "owning_profile", "owner_as_page"] {
         if let Some(owner) = node.get(key) {
@@ -383,7 +395,9 @@ fn find_creation_time(blocks: &[Value]) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{get_content_node, get_op_name, get_op_owner, get_video_link, target_video_id};
+    use super::{
+        get_content_node, get_op_name, get_op_owner, get_video_link, handle_by_id, target_video_id,
+    };
     use crate::parsers::util::{author_avatar_in_node, author_id_in_node};
     use scraper::Html;
     use serde_json::json;
@@ -447,6 +461,32 @@ mod tests {
             get_op_name(&blocks, &content, "123").as_deref(),
             Some("Right Page")
         );
+    }
+
+    #[test]
+    fn handle_comes_from_the_node_with_the_owners_id() {
+        let owner = json!({
+            "id": "100",
+            "owner_as_page": {"id": "200", "name": "Same Name"}
+        });
+        let actor = |id: &str, url: &str| {
+            json!({"creation_story": {"actors": [
+                {"id": id, "name": "Same Name", "url": url}
+            ]}})
+        };
+        let namesake = actor("999", "https://www.facebook.com/namesake");
+        let blocks = [
+            namesake.clone(),
+            json!({"owner": owner}),
+            actor("100", "https://www.facebook.com/right.page"),
+        ];
+        assert_eq!(handle_by_id(&blocks, &owner).as_deref(), Some("right.page"));
+
+        // No link by that id, or no vanity name in it: `profile.php` decides.
+        assert_eq!(handle_by_id(&[namesake], &owner), None);
+        let unnamed = actor("100", "https://www.facebook.com/profile.php?id=100");
+        assert_eq!(handle_by_id(&[unnamed], &owner), None);
+        assert_eq!(handle_by_id(&blocks, &json!({"name": "Same Name"})), None);
     }
 
     #[test]
