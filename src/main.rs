@@ -33,6 +33,10 @@ use crate::routes::{router, AppState};
 /// instead of piling concurrent load onto the cookie pool. Tune for your host.
 const MAX_INFLIGHT_FETCHES: usize = 16;
 
+/// Pages are parsed synchronously on the runtime's workers, so this also caps
+/// concurrent parses. Each large one takes tens of MB, whatever the core count.
+const MAX_PARSER_THREADS: usize = 2;
+
 #[derive(Parser, Debug)]
 #[command(name = "facebed", about = "Facebook embed proxy server")]
 struct Args {
@@ -53,8 +57,16 @@ struct Args {
     dump_dir: PathBuf,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(cpus.min(MAX_PARSER_THREADS))
+        .enable_all()
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> anyhow::Result<()> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 

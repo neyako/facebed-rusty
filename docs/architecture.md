@@ -135,6 +135,18 @@ and cookies (`CookieJar::load_strict`: a malformed file or unreadable directory 
    limit the footer says `contains N+ media`, counting a cut-short grid in full
    (`ParsedPost::media_count`).
 
+### Memory
+
+These keep `MAX_INFLIGHT_FETCHES` (16) scrapes of large pages inside a 256 MB process:
+
+- `fetch::MAX_PAGE_BYTES` (8 MB; the largest real page seen is 7.9 MB): a longer page is cut there
+  and the prefix parsed. A `Parse` error on a cut page says so and carries no HTML.
+- `main::MAX_PARSER_THREADS` (2): concurrent parses. Works because parsing is synchronous on the
+  Tokio workers: don't move it to `spawn_blocking` or hold a `FetchedPage` across an `.await`.
+  Fixed on purpose: 16 scrapes of ~1.4s with ~13ms of CPU each need about 0.15 of a core.
+- `fetch::HEDGE_PAGE_BUDGET` (96 MB): hedged reads are dropped while page bodies hold more. First
+  attempts and failovers never are.
+
 ### Parsers
 
 Each parser module exposes an async `process(ctx, post_path) -> FacebedResult<ParsedPost>`
@@ -253,7 +265,7 @@ posts and `share/p`/`share/v` targets, but got the login-wall error on reels,
 Asia (2026-12-25), the page behind that error held the whole reel, and public Page reels
 now load for guests there (see Login-wall detection). Not re-tested from the US. Guest
 rescues posts whose author blocked our account or a dead cookie. When
-everything fails, `final_error` reports a cookie account's `Parse` error first so
+everything fails, `error_to_report` reports a cookie account's `Parse` error first so
 parser bugs still reach the webhook.
 
 Accounts are penalized (cooldown + failure count toward the @everyone alert) only on
