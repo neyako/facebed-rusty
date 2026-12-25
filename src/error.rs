@@ -1,3 +1,4 @@
+use crate::fetch::MAX_PAGE_BYTES;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -37,9 +38,15 @@ impl FacebedError {
     }
 
     pub fn parse_with(msg: impl Into<String>, html: String, url: String) -> Self {
+        let mut message = msg.into();
+        // The missing data is probably past the cut; don't upload the rest.
+        let cut = html.len() >= MAX_PAGE_BYTES;
+        if cut {
+            message.push_str(" (page cut at the size limit)");
+        }
         Self::Parse {
-            message: msg.into(),
-            html: Some(html),
+            message,
+            html: (!cut).then_some(html),
             url: Some(url),
         }
     }

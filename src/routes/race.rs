@@ -175,22 +175,30 @@ where
     // `reread`: the identity already has an attempt running. A re-read only
     // helps if it is fast; one still running after ACCOUNT_HEDGE_AFTER is
     // slow-dripped too and can never overtake the original, so it is dropped
-    // (`None`) instead of holding the response until it is cut.
-    let spawn = |tasks: &mut tokio::task::JoinSet<_>, identity: Option<usize>, reread: bool| {
+    // (`None`) instead of holding the response until it is cut. Any hedge
+    // (`hedge_limit`) is also dropped when page reads run over their budget.
+    let spawn = |tasks: &mut tokio::task::JoinSet<_>,
+                 identity: Option<usize>,
+                 hedge_limit: Option<Duration>| {
         let fut = attempt(identity);
+        let fetcher = state.ctx.fetcher.clone();
         tasks.spawn(crate::fetch::RESPONSE_DEADLINE.scope(deadline, async move {
             let started = TokioInstant::now();
-            let result = if reread {
-                tokio::time::timeout(ACCOUNT_HEDGE_AFTER, fut).await.ok()
-            } else {
-                Some(fut.await)
+            let result = match hedge_limit {
+                None => Some(fut.await),
+                Some(limit) => tokio::select! {
+                    biased;
+                    result = fut => Some(result),
+                    _ = tokio::time::sleep(limit) => None,
+                    _ = fetcher.page_budget_exceeded() => None,
+                },
             };
             (identity, started.elapsed(), result)
         }));
     };
-    spawn(&mut tasks, first, false);
+    spawn(&mut tasks, first, None);
     let mut hedge_at = race_started + ACCOUNT_HEDGE_AFTER;
-    let mut failed: Vec<(Option<usize>, FacebedError)> = Vec::new();
+    let mut failed: Option<(Option<usize>, FacebedError)> = None;
     let mut penalized = PENALIZED_ACCOUNTS.try_with(Vec::clone).unwrap_or_default();
 
     loop {
@@ -215,8 +223,16 @@ where
                         path = %path,
                         account = %label(identity),
                         race_ms = race_started.elapsed().as_millis(),
-                        "dropping slow re-read"
+                        "dropping hedge"
                     );
+                    // Dropped for memory before it was tried: keep it as a failover.
+                    if identity != first {
+                        if tasks.is_empty() {
+                            spawn(&mut tasks, identity, None);
+                        } else {
+                            queue.push_front(identity);
+                        }
+                    }
                     continue;
                 };
                 match result {
@@ -259,12 +275,12 @@ where
                             queue.clear();
                             guest_fallback = false;
                         }
-                        failed.push((identity, e));
+                        failed = Some(error_to_report(failed.take(), (identity, e)));
                         let next = queue.pop_front().or_else(|| {
                             std::mem::take(&mut guest_fallback).then_some(None)
                         });
                         if let Some(next) = next.filter(|_| TokioInstant::now() <= last_start) {
-                            spawn(&mut tasks, next, false);
+                            spawn(&mut tasks, next, None);
                             hedge_at = TokioInstant::now() + ACCOUNT_HEDGE_AFTER;
                         }
                     }
@@ -282,13 +298,17 @@ where
                     race_ms = race_started.elapsed().as_millis(),
                     "slow scrape; hedging with another attempt"
                 );
-                spawn(&mut tasks, next, reread);
+                let limit = if reread { ACCOUNT_HEDGE_AFTER } else { DISCORD_RESPONSE_BUDGET };
+                spawn(&mut tasks, next, Some(limit));
                 hedge_at = TokioInstant::now() + ACCOUNT_HEDGE_AFTER;
             }
         }
     }
 
-    let err = final_error(failed);
+    let err = failed.map_or_else(
+        || FacebedError::no_data("no accounts available"),
+        |(_, e)| e,
+    );
     warn!(
         path = %path,
         kind = ?kind,
@@ -299,17 +319,23 @@ where
     Err(err)
 }
 
-/// Pick the error to report after every attempt failed: a cookie account's
-/// parser bug first (so the webhook sees it), then the last cookie-account
-/// error, then anything. A guest login wall is expected noise.
-fn final_error(mut failed: Vec<(Option<usize>, FacebedError)>) -> FacebedError {
-    let pos = failed
-        .iter()
-        .rposition(|(identity, e)| identity.is_some() && matches!(e, FacebedError::Parse { .. }))
-        .or_else(|| failed.iter().rposition(|(identity, _)| identity.is_some()))
-        .or(failed.len().checked_sub(1));
-    pos.map(|pos| failed.swap_remove(pos).1)
-        .unwrap_or_else(|| FacebedError::no_data("no accounts available"))
+/// Pick which of two failed attempts to report: a cookie account's parser bug
+/// first (so the webhook sees it), then a cookie account's error, then guest's,
+/// whose login wall is expected noise. A tie goes to the later one. The other is
+/// dropped at once, because a parser error holds its whole page.
+fn error_to_report(
+    kept: Option<(Option<usize>, FacebedError)>,
+    new: (Option<usize>, FacebedError),
+) -> (Option<usize>, FacebedError) {
+    let rank = |(identity, e): &(Option<usize>, FacebedError)| match e {
+        _ if identity.is_none() => 0,
+        FacebedError::Parse { .. } => 2,
+        _ => 1,
+    };
+    match kept {
+        Some(kept) if rank(&kept) > rank(&new) => kept,
+        _ => new,
+    }
 }
 
 /// Healthy accounts in configured priority, the account that last worked for
@@ -630,20 +656,64 @@ mod tests {
         );
     }
 
+    /// Two accounts; the first fails at `fail_ms` and page reads go over budget
+    /// at 4s, with the hedge (started at 3s) running. Returns the identities tried.
+    async fn hedge_over_page_budget(fail_ms: u64) -> Vec<Option<usize>> {
+        let state = test_state();
+        let tried = std::sync::Mutex::new(Vec::new());
+        let attempt = |identity| {
+            tried.lock().unwrap().push(identity);
+            async move {
+                let (ms, result) = match identity {
+                    Some(0) => (fail_ms, Err(FacebedError::no_data("private"))),
+                    Some(_) => (1500, Ok(activity_post())),
+                    None => (300, Err(FacebedError::LoginWall("guest".into()))),
+                };
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                result
+            }
+        };
+        let order = vec![Some(0), Some(1)];
+        let race = super::race_identities(&state, "x", ParserKind::Comment, None, order, attempt);
+        let fill = async {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let over = crate::fetch::HEDGE_PAGE_BUDGET + 1;
+            let held = &state.ctx.fetcher.page_bytes_in_flight;
+            held.fetch_add(over, std::sync::atomic::Ordering::SeqCst);
+        };
+        assert_eq!(tokio::join!(race, fill).0.unwrap().1, Some(1));
+        tried.into_inner().unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hedge_dropped_over_page_budget_stays_a_failover() {
+        let tried = [Some(0), Some(1), Some(1)];
+        assert_eq!(hedge_over_page_budget(5000).await, tried);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hedge_dropped_after_every_other_attempt_failed_restarts() {
+        let tried = [Some(0), Some(1), None, Some(1)];
+        assert_eq!(hedge_over_page_budget(3500).await, tried);
+    }
+
     #[test]
-    fn final_error_prefers_cookie_parse_bug_over_later_failures() {
-        use crate::error::FacebedError;
-        let err = super::final_error(vec![
-            (Some(0), FacebedError::parse("bug")),
-            (Some(1), FacebedError::no_data("private")),
-            (None, FacebedError::LoginWall("guest".into())),
-        ]);
-        assert!(matches!(err, FacebedError::Parse { .. }));
-        let err = super::final_error(vec![
-            (Some(0), FacebedError::no_data("private")),
-            (None, FacebedError::LoginWall("guest".into())),
-        ]);
-        assert!(matches!(err, FacebedError::NoData(_)));
+    fn cookie_parse_bug_is_reported_over_later_failures() {
+        let private = || (Some(1), FacebedError::no_data("private"));
+        let guest = || (None, FacebedError::LoginWall("guest".into()));
+        let report = |first, second| super::error_to_report(Some(first), second).1;
+        for later in [private(), guest()] {
+            let err = report((Some(0), FacebedError::parse("bug")), later);
+            assert!(matches!(err, FacebedError::Parse { .. }));
+        }
+        assert!(matches!(
+            report(private(), guest()),
+            FacebedError::NoData(_)
+        ));
+        assert!(matches!(
+            report(guest(), private()),
+            FacebedError::NoData(_)
+        ));
     }
 
     #[test]

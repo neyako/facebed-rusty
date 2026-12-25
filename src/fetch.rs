@@ -9,7 +9,7 @@ use regex::Regex;
 use reqwest::{Client, RequestBuilder};
 use scraper::{Html, Selector};
 use serde_json::Value;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::LazyLock;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -37,6 +37,7 @@ pub struct Fetcher {
     media_size_cache: Mutex<TtlMap<Option<u64>>>,
     distrust_estimates: AtomicBool,
     profile_cache: Mutex<TtlMap<Option<String>>>,
+    pub page_bytes_in_flight: Arc<AtomicUsize>,
 }
 
 pub enum EarlyFetch<T> {
@@ -153,6 +154,14 @@ const VIDEO_HEAD_TIMEOUT: Duration = Duration::from_millis(750);
 /// partial fetches): the scanner matched at p99 2.9s / max 3.4s, so 4.5s
 /// never cuts a fetch that would have gone on to succeed.
 pub(crate) const PARTIAL_STREAM_DEADLINE: Duration = Duration::from_millis(4500);
+
+/// Stop reading a page here and parse what arrived. The largest real page seen
+/// is 7.9 MB, and embed data sits in the first third of it.
+pub const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Past this many page bytes in flight, hedged reads are dropped.
+pub const HEDGE_PAGE_BUDGET: usize = 96 * 1024 * 1024;
+
 const VIDEO_HEAD_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const VIDEO_HEAD_CACHE_MAX: usize = 256;
 
@@ -216,6 +225,7 @@ impl Fetcher {
             media_size_cache: Mutex::new(TtlMap::new(VIDEO_HEAD_CACHE_TTL, VIDEO_HEAD_CACHE_MAX)),
             distrust_estimates: AtomicBool::new(false),
             profile_cache: Mutex::new(TtlMap::new(PROFILE_CACHE_TTL, PROFILE_CACHE_MAX)),
+            page_bytes_in_flight: Arc::default(),
         })
     }
 
@@ -280,7 +290,7 @@ impl Fetcher {
         };
         let status = resp.status();
         let final_url = resp.url().to_string();
-        let body = match resp.text().await {
+        let body = match read_page(resp).await {
             Ok(body) => body,
             Err(e) => {
                 return CookieAccountCheck {
@@ -530,16 +540,9 @@ impl Fetcher {
 
     /// Fetch a Facebook path. Optionally attach cookies. Raises LoginWall on login walls.
     pub async fn fetch(&self, post_path: &str) -> FacebedResult<FetchedPage> {
-        let started = Instant::now();
-        let (url, resp, account_label, response_ms) =
-            self.send_facebook_get(post_path, started).await?;
-        let status = resp.status();
-        let final_url = resp.url().to_string();
-        let read_started = Instant::now();
-        let html = resp.text().await?;
-        let read_ms = read_started.elapsed().as_millis();
-        tracing::debug!(path = %post_path, account = %account_label, status = %status, final_url = %final_url, len = html.len(), partial = false, response_ms, read_ms, total_ms = started.elapsed().as_millis(), "fetch done");
-        FetchedPage::from_html(url, html, post_path, false, false)
+        let page = self.fetch_until(post_path, None, |_| false).await?;
+        check_or_raise(&page, post_path)?;
+        Ok(page)
     }
 
     /// Fetch a Facebook path, stopping early once `should_stop` says the
@@ -562,10 +565,9 @@ impl Fetcher {
                 should_stop(bytes).then_some(())
             })
             .await?;
-        let html = String::from_utf8_lossy(&body).into_owned();
         Ok(FetchedPage::parse(
             url,
-            html,
+            body.into_html(),
             post_path,
             early.is_some() || deadline_cut,
             deadline_cut,
@@ -590,7 +592,7 @@ impl Fetcher {
         if let Some(done) = early {
             return Ok(EarlyFetch::Early(done));
         }
-        let html = String::from_utf8_lossy(&body).into_owned();
+        let html = body.into_html();
         let page = FetchedPage::from_html(url, html, post_path, deadline_cut, deadline_cut)?;
         Ok(EarlyFetch::Full(page))
     }
@@ -600,7 +602,7 @@ impl Fetcher {
         post_path: &str,
         cut_after: Option<Duration>,
         mut try_stop: F,
-    ) -> FacebedResult<(String, Vec<u8>, Option<T>, bool)>
+    ) -> FacebedResult<(String, PageBody, Option<T>, bool)>
     where
         F: FnMut(&[u8]) -> Option<T>,
     {
@@ -609,7 +611,10 @@ impl Fetcher {
             self.send_facebook_get(post_path, started).await?;
         let status = resp.status();
         let final_url = resp.url().to_string();
-        let mut body = Vec::new();
+        let mut body = PageBody {
+            in_flight: self.page_bytes_in_flight.clone(),
+            bytes: Vec::new(),
+        };
         let mut early: Option<T> = None;
         let mut deadline_cut = false;
         let read_started = Instant::now();
@@ -621,7 +626,7 @@ impl Fetcher {
                         deadline_cut = true;
                         break;
                     }
-                    match tokio::time::timeout(remaining, resp.chunk()).await {
+                    match tokio::time::timeout(remaining, body.read_chunk(&mut resp)).await {
                         Ok(next) => next,
                         Err(_elapsed) => {
                             deadline_cut = true;
@@ -629,17 +634,14 @@ impl Fetcher {
                         }
                     }
                 }
-                None => resp.chunk().await,
+                None => body.read_chunk(&mut resp).await,
             };
-            match next? {
-                Some(chunk) => {
-                    body.extend_from_slice(&chunk);
-                    if let Some(done) = try_stop(&body) {
-                        early = Some(done);
-                        break;
-                    }
-                }
-                None => break,
+            if !next? {
+                break;
+            }
+            if let Some(done) = try_stop(&body.bytes) {
+                early = Some(done);
+                break;
             }
         }
         let read_ms = read_started.elapsed().as_millis();
@@ -647,7 +649,7 @@ impl Fetcher {
             tracing::warn!(
                 path = %post_path,
                 account = %account_label,
-                len = body.len(),
+                len = body.bytes.len(),
                 read_ms,
                 "partial stream deadline exceeded (cut)"
             );
@@ -657,7 +659,7 @@ impl Fetcher {
             account = %account_label,
             status = %status,
             final_url = %final_url,
-            len = body.len(),
+            len = body.bytes.len(),
             partial = early.is_some() || deadline_cut,
             response_ms,
             read_ms,
@@ -665,6 +667,13 @@ impl Fetcher {
             "fetch done"
         );
         Ok((url, body, early, deadline_cut))
+    }
+
+    /// Returns once page reads hold more than [`HEDGE_PAGE_BUDGET`].
+    pub async fn page_budget_exceeded(&self) {
+        while self.page_bytes_in_flight.load(Ordering::Relaxed) <= HEDGE_PAGE_BUDGET {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// GET `url` as the attempt's identity: the account in [`ACCOUNT_OVERRIDE`]
@@ -687,6 +696,52 @@ impl Fetcher {
         }
         (req.header("user-agent", user_agent), account_label)
     }
+}
+
+/// A page being read, counted in `in_flight` until it is parsed or dropped.
+#[derive(Default)]
+struct PageBody {
+    bytes: Vec<u8>,
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl PageBody {
+    /// Append the next chunk; false at the end of the page or at [`MAX_PAGE_BYTES`].
+    async fn read_chunk(&mut self, resp: &mut reqwest::Response) -> FacebedResult<bool> {
+        let room = MAX_PAGE_BYTES - self.bytes.len();
+        if room == 0 {
+            tracing::warn!(url = %resp.url(), "page cut at the size limit");
+            return Ok(false);
+        }
+        let Some(chunk) = resp.chunk().await? else {
+            return Ok(false);
+        };
+        let chunk = &chunk[..chunk.len().min(room)];
+        self.bytes.extend_from_slice(chunk);
+        self.in_flight.fetch_add(chunk.len(), Ordering::Relaxed);
+        Ok(true)
+    }
+
+    /// Reuses the buffer unless a read cut mid-character needs repair.
+    fn into_html(mut self) -> String {
+        let bytes = std::mem::take(&mut self.bytes);
+        self.in_flight.fetch_sub(bytes.len(), Ordering::Relaxed);
+        String::from_utf8(bytes)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    }
+}
+
+impl Drop for PageBody {
+    fn drop(&mut self) {
+        self.in_flight
+            .fetch_sub(self.bytes.len(), Ordering::Relaxed);
+    }
+}
+
+async fn read_page(mut resp: reqwest::Response) -> FacebedResult<String> {
+    let mut body = PageBody::default();
+    while body.read_chunk(&mut resp).await? {}
+    Ok(body.into_html())
 }
 
 /// Resolve `post_path` to an absolute URL, refusing anything that is not a
@@ -1577,6 +1632,48 @@ mod tests {
             None
         );
         assert_eq!(profile_handle_from_url("https://example.com/alice"), None);
+    }
+
+    #[tokio::test]
+    async fn a_page_past_the_size_limit_is_cut_not_refused() {
+        use axum::http::Response;
+
+        let mut body = super::PageBody::default();
+        // The limit falls inside the last character.
+        let page = "x".repeat(super::MAX_PAGE_BYTES - 1) + "é";
+        let mut resp = Response::new(page).into();
+        assert!(body.read_chunk(&mut resp).await.unwrap());
+        assert!(!body.read_chunk(&mut resp).await.unwrap());
+        let html = body.into_html();
+        assert!(html.ends_with("x\u{fffd}"));
+
+        let err = crate::error::FacebedError::parse_with("no post", html, String::new());
+        assert!(matches!(
+            &err,
+            crate::error::FacebedError::Parse { html: None, .. }
+        ));
+        assert_eq!(
+            err.to_string(),
+            "parse: no post (page cut at the size limit)"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_rejects_a_login_wall() {
+        use crate::error::FacebedError;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let wall = axum::response::Html(r#"<script>{"login_data":{}}</script>"#);
+        let server = axum::Router::new().fallback(move || async move { wall });
+        tokio::spawn(async move { axum::serve(listener, server).await });
+
+        let fetcher = super::Fetcher::with_fake_facebook(super::CookieJar::empty(), addr);
+        let page = format!("http://www.facebook.com:{}/photo/?fbid=1", addr.port());
+        assert!(matches!(
+            fetcher.fetch(&page).await,
+            Err(FacebedError::LoginWall(_))
+        ));
     }
 
     #[test]
