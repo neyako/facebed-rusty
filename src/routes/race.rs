@@ -3,8 +3,8 @@
 use super::dispatch::{scope_key, ParserKind};
 use super::{run_parser, AppState, DISCORD_RESPONSE_BUDGET};
 use crate::cookies::NOTIFY_FAILURE_THRESHOLD;
-use crate::error::FacebedError;
-use crate::fetch::ACCOUNT_OVERRIDE;
+use crate::error::{FacebedError, FacebedResult};
+use crate::fetch::{ACCOUNT_OVERRIDE, PENALIZED_ACCOUNTS};
 use crate::parsers::{photo_set, ParsedPost};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
@@ -20,6 +20,21 @@ const ACCOUNT_HEDGE_AFTER: Duration = Duration::from_millis(3000);
 /// failover) that cannot beat the response deadline. Keeps a request to at
 /// most one hedge round instead of piling multi-MB fetches onto one permit.
 const ATTEMPT_MIN_REMAINING: Duration = Duration::from_millis(3000);
+
+/// Resolve a share link, penalizing the accounts Facebook blocked. Also
+/// returns those, for [`PENALIZED_ACCOUNTS`].
+pub(super) async fn resolve_share(
+    state: &AppState,
+    path: &str,
+) -> FacebedResult<(Option<String>, Vec<usize>)> {
+    let mut penalized = Vec::new();
+    let on_blocked = |account, e: &FacebedError| {
+        penalize_account(state, account, e);
+        penalized.push(account);
+    };
+    let resolved = crate::fetch::resolve_share_link(&state.ctx.fetcher, path, on_blocked).await?;
+    Ok((resolved, penalized))
+}
 
 /// Scrape one post, racing cookie accounts (see [`race_identities`]), then
 /// resolve its optional author handle and missing photos using the winning
@@ -176,7 +191,7 @@ where
     spawn(&mut tasks, first, false);
     let mut hedge_at = race_started + ACCOUNT_HEDGE_AFTER;
     let mut failed: Vec<(Option<usize>, FacebedError)> = Vec::new();
-    let mut penalized: Vec<usize> = Vec::new();
+    let mut penalized = PENALIZED_ACCOUNTS.try_with(Vec::clone).unwrap_or_default();
 
     loop {
         let cooled = |i: usize| state.ctx.fetcher.cookies().load().in_cooldown(i);
@@ -381,6 +396,133 @@ mod tests {
     use crate::routes::test_support::{activity_post, test_state};
 
     use std::sync::Arc;
+
+    /// A fake Facebook where account `i` gets `answers[i]` for a share link and
+    /// guest gets the last one. A `Location` is answered as a redirect, an
+    /// address starting with `=` as a page naming it as canonical (HEAD on such
+    /// a page tells nothing). Returns the state, the link, and who asked how.
+    async fn fake_share(
+        answers: &'static [&'static str],
+    ) -> (AppState, String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use axum::response::IntoResponse;
+
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let guest = answers.len() - 1;
+        let server = axum::Router::new().fallback(
+            move |method: axum::http::Method, headers: axum::http::HeaderMap| async move {
+                let account = headers
+                    .get("cookie")
+                    .and_then(|cookie| cookie.to_str().ok()?.strip_prefix("c_user=")?.parse().ok());
+                let who = account.map_or("guest".into(), |i: usize| i.to_string());
+                log.lock().unwrap().push(format!("{method} {who}"));
+                let answer = answers[account.unwrap_or(guest)];
+                match answer.strip_prefix('=') {
+                    Some(canonical) => axum::response::Html(format!(
+                        "<link rel=\"canonical\" href=\"{canonical}\"/></head>"
+                    ))
+                    .into_response(),
+                    None => axum::response::Redirect::to(answer).into_response(),
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, server).await });
+
+        let accounts: Vec<_> = (0..guest)
+            .map(|i| {
+                let entry = serde_json::json!({"name": "c_user", "value": i.to_string()});
+                serde_json::json!({"label": format!("a{i}"), "entries": [entry]})
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cookies.json");
+        let cookies = serde_json::json!({ "accounts": accounts }).to_string();
+        std::fs::write(&path, cookies).unwrap();
+        let jar = crate::cookies::CookieJar::load(&path).unwrap();
+        let mut state = test_state();
+        state.ctx = Arc::new(crate::parsers::ParserCtx {
+            fetcher: Arc::new(crate::fetch::Fetcher::with_fake_facebook(jar, addr)),
+            config: state.ctx.config.clone(),
+        });
+        let link = format!("http://www.facebook.com:{}/share/p/A/", addr.port());
+        (state, link, asked)
+    }
+
+    const POST: &str = "/page/posts/1";
+    const LOGIN: &str = "/login/?next=x";
+    const CHECKPOINT: &str = "/checkpoint/1/?next=x";
+
+    #[tokio::test]
+    async fn blocked_account_hands_the_share_link_to_the_next_one_and_cools_down() {
+        let cases: [(&'static [&'static str], &[&str], &[usize]); 5] = [
+            (&[POST, POST, LOGIN], &["HEAD 0"], &[]),
+            (&[LOGIN, POST, LOGIN], &["HEAD 0", "HEAD 1"], &[0]),
+            (
+                &["=/login/", "/recover/initiate", POST, LOGIN],
+                &["HEAD 0", "GET 0", "HEAD 1", "HEAD 2"],
+                &[0, 1],
+            ),
+            (
+                &[LOGIN, CHECKPOINT, POST],
+                &["HEAD 0", "HEAD 1", "HEAD guest"],
+                &[0, 1],
+            ),
+            // Finding nothing is no evidence against the account.
+            (
+                &["=/share/p/A/", POST],
+                &["HEAD 0", "GET 0", "HEAD guest"],
+                &[],
+            ),
+        ];
+        for (answers, requests, blocked) in cases {
+            let (state, link, asked) = fake_share(answers).await;
+            let (resolved, penalized) = super::resolve_share(&state, &link).await.unwrap();
+            assert_eq!(resolved.as_deref(), Some("page/posts/1"), "{answers:?}");
+            assert_eq!(*asked.lock().unwrap(), requests, "{answers:?}");
+            assert_eq!(penalized, blocked, "{answers:?}");
+            let jar = state.ctx.fetcher.cookies().load();
+            let cooled: Vec<_> = (0..jar.len()).filter(|&i| jar.in_cooldown(i)).collect();
+            assert_eq!(cooled, blocked, "{answers:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn guest_is_not_asked_about_a_link_into_a_private_group() {
+        let (state, link, asked) = fake_share(&["=/groups/1/", POST]).await;
+        let (resolved, penalized) = super::resolve_share(&state, &link).await.unwrap();
+        assert_eq!((resolved, penalized), (None, Vec::new()));
+        assert_eq!(*asked.lock().unwrap(), ["HEAD 0", "GET 0"]);
+    }
+
+    #[tokio::test]
+    async fn share_link_nobody_can_open_resolves_to_nothing_and_alerts() {
+        let (state, link, asked) = fake_share(&[LOGIN, LOGIN]).await;
+        let jar = state.ctx.fetcher.cookies().load_full();
+        for _ in 0..NOTIFY_FAILURE_THRESHOLD {
+            let (resolved, _) = super::resolve_share(&state, &link).await.unwrap();
+            assert_eq!(resolved, None);
+        }
+        assert_eq!(asked.lock().unwrap()[..2], ["HEAD 0", "HEAD guest"]);
+        // The alert fired: it is what resets the count.
+        assert_eq!(jar.mark_failed(0), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn block_counted_by_the_share_lookup_is_not_counted_again_by_the_scrape() {
+        for (already, count) in [(vec![0], 1), (vec![], 2)] {
+            let (state, ..) = fake_share(&[LOGIN, LOGIN]).await;
+            let jar = state.ctx.fetcher.cookies().load_full();
+            let attempt =
+                |_| async { Err::<ParsedPost, _>(FacebedError::LoginWall("cookie".into())) };
+            let order = vec![Some(0)];
+            let race =
+                super::race_identities(&state, "p", ParserKind::JsonPost, None, order, attempt);
+            assert!(PENALIZED_ACCOUNTS.scope(already, race).await.is_err());
+            assert_eq!(jar.mark_failed(0), count);
+        }
+    }
 
     /// One account: its first read is cut at 4.8s, the 3s re-read takes
     /// `reread_ms` and succeeds, guest (started on the failure) hits a login

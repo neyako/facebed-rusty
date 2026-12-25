@@ -19,6 +19,9 @@ tokio::task_local! {
     /// Set per attempt by the account race in `routes::scrape_with_accounts`.
     pub static ACCOUNT_OVERRIDE: Option<usize>;
     pub static RESPONSE_DEADLINE: Instant;
+    /// Accounts this request's share lookup already penalized, so the scrape
+    /// that follows does not count the same block twice.
+    pub static PENALIZED_ACCOUNTS: Vec<usize>;
 }
 
 pub struct Fetcher {
@@ -201,6 +204,8 @@ impl Fetcher {
         checks
     }
 
+    /// Load `/me` as one account. An account Facebook blocks is cooled down, so
+    /// requests stop trying it first; a network error is no evidence of that.
     pub async fn check_cookie_account(&self, account_index: usize) -> CookieAccountCheck {
         let guard = self.cookies.load();
         let Some(acc) = guard.account_at(account_index) else {
@@ -270,6 +275,7 @@ impl Fetcher {
 
         let doc = Html::parse_document(&body);
         if let Some(reason) = cookie_probe_blocked_reason(&final_url, &body, &doc) {
+            guard.mark_failed(account_index);
             return CookieAccountCheck {
                 index: account_index,
                 label,
@@ -643,41 +649,37 @@ fn facebook_fetch_url(post_path: &str) -> FacebedResult<String> {
     }
 }
 
+/// Latest a guest share lookup may finish. Leaves the scrape that follows 3.5s
+/// of the 8.5s response budget.
+const SHARE_GUEST_DEADLINE: Duration = Duration::from_secs(5);
+
 /// Resolve a `/share/v/...` or `/share/[pr]/...` link to its canonical
 /// content path.
 ///
-/// Cookie accounts are tried in configured priority order; when no cookies are
-/// loaded, runs once anonymously.
-pub async fn resolve_share_link(fetcher: &Fetcher, path: &str) -> FacebedResult<Option<String>> {
-    let is_share_v = is_share_v_path(path);
+/// Cookie accounts are tried in configured priority order, then guest once if
+/// that still leaves time to scrape the post. `on_blocked` hears about each
+/// account Facebook sent to a login or checkpoint page instead.
+pub async fn resolve_share_link(
+    fetcher: &Fetcher,
+    path: &str,
+    mut on_blocked: impl FnMut(usize, &FacebedError),
+) -> FacebedResult<Option<String>> {
+    let started = Instant::now();
     let order = fetcher.cookies.load().priority_order();
     if order.is_empty() {
-        if let Some(resolved) = resolve_share_link_head(fetcher, path, None)
-            .await
-            .filter(|p| head_target_usable(p, is_share_v))
-        {
-            return Ok(Some(resolved));
-        }
-        return resolve_share_link_body(fetcher, path, None, is_share_v).await;
+        return resolve_share_link_as(fetcher, path, None).await;
     }
 
+    let mut group_landing = false;
     for account_index in order {
         let label = share_account_label(fetcher, Some(account_index));
-
-        if let Some(resolved) = resolve_share_link_head(fetcher, path, Some(account_index))
-            .await
-            .filter(|p| head_target_usable(p, is_share_v))
-        {
-            tracing::debug!(account = %label, resolved = %resolved, "resolved share link with account head");
-            return Ok(Some(resolved));
-        }
-
-        match resolve_share_link_body(fetcher, path, Some(account_index), is_share_v).await {
+        match resolve_share_link_as(fetcher, path, Some(account_index)).await {
             Ok(Some(resolved)) if share_resolution_usable(&resolved) => {
-                tracing::debug!(account = %label, resolved = %resolved, "resolved share link with account body");
+                tracing::debug!(account = %label, resolved = %resolved, "resolved share link with account");
                 return Ok(Some(resolved));
             }
             Ok(resolved) => {
+                group_landing |= resolved.is_some();
                 tracing::warn!(
                     account = %label,
                     resolved = %resolved.as_deref().unwrap_or(""),
@@ -686,10 +688,69 @@ pub async fn resolve_share_link(fetcher: &Fetcher, path: &str) -> FacebedResult<
             }
             Err(e) => {
                 tracing::warn!(account = %label, error = %e, "account share resolve failed");
+                if matches!(e, FacebedError::LoginWall(_) | FacebedError::Checkpointed) {
+                    on_blocked(account_index, &e);
+                }
             }
         }
     }
-    Ok(None)
+
+    // Guests hit a login wall on group posts, so asking would only delay the
+    // answer that nobody can see this one.
+    if group_landing {
+        return Ok(None);
+    }
+    let budget = SHARE_GUEST_DEADLINE.saturating_sub(started.elapsed());
+    let guest = tokio::time::timeout(budget, resolve_share_link_as(fetcher, path, None)).await;
+    let resolved = guest.ok().and_then(Result::ok).flatten();
+    Ok(resolved.filter(|resolved| share_resolution_usable(resolved)))
+}
+
+#[cfg(test)]
+impl Fetcher {
+    /// A fetcher whose `www.facebook.com` is a local server at `addr`. Redirects
+    /// are not followed, like the hop out of a share link in production.
+    pub fn with_fake_facebook(jar: CookieJar, addr: std::net::SocketAddr) -> Self {
+        let mut fetcher = Self::new(Arc::new(arc_swap::ArcSwap::from_pointee(jar))).unwrap();
+        fetcher.client = Client::builder()
+            .resolve("www.facebook.com", addr)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        fetcher
+    }
+}
+
+/// Resolve a share link as one account, or as guest for `None`.
+async fn resolve_share_link_as(
+    fetcher: &Fetcher,
+    path: &str,
+    account_index: Option<usize>,
+) -> FacebedResult<Option<String>> {
+    let is_share_v = is_share_v_path(path);
+    if let Some(resolved) = resolve_share_link_head(fetcher, path, account_index).await {
+        reject_blocked_target(&resolved)?;
+        if head_target_usable(&resolved, is_share_v) {
+            return Ok(Some(resolved));
+        }
+    }
+    let resolved = resolve_share_link_body(fetcher, path, account_index, is_share_v).await?;
+    if let Some(resolved) = resolved.as_deref() {
+        reject_blocked_target(resolved)?;
+    }
+    Ok(resolved)
+}
+
+/// A share link "resolved" to a login, checkpoint or recovery page: Facebook
+/// blocked whoever asked, and the address says nothing about the post.
+fn reject_blocked_target(path: &str) -> FacebedResult<()> {
+    match path.split(['/', '?']).next() {
+        Some("login" | "login.php") => Err(FacebedError::LoginWall(
+            "share link redirected to login".into(),
+        )),
+        Some("checkpoint" | "recover") => Err(FacebedError::checkpointed()),
+        _ => Ok(()),
+    }
 }
 
 fn is_share_v_path(path: &str) -> bool {
@@ -762,8 +823,9 @@ async fn resolve_share_link_body(
     // follow that validated Facebook target so we can read canonical/og:url
     // from `<head>`.
     if let Some(target) = stopped_redirect.as_deref() {
-        let usable =
-            facebook_path_from_url(target).is_some_and(|p| head_target_usable(&p, is_share_v));
+        let usable = facebook_path_from_url(target).is_some_and(|p| {
+            head_target_usable(&p, is_share_v) || reject_blocked_target(&p).is_err()
+        });
         let host_ok = Url::parse(target)
             .ok()
             .and_then(|u| u.host_str().map(is_facebook_page_host))
@@ -1546,6 +1608,32 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn only_facebooks_own_block_pages_are_rejected_as_share_targets() {
+        use super::reject_blocked_target;
+        use crate::error::FacebedError;
+
+        for login in ["login/?next=%2Fshare%2Fp%2FA", "login.php?next=x", "login"] {
+            let result = reject_blocked_target(login);
+            assert!(matches!(result, Err(FacebedError::LoginWall(_))), "{login}");
+        }
+        for checkpoint in ["checkpoint/1501092823525282/?next=x", "recover/initiate"] {
+            let result = reject_blocked_target(checkpoint);
+            assert!(
+                matches!(result, Err(FacebedError::Checkpointed)),
+                "{checkpoint}"
+            );
+        }
+        for post in [
+            "login.nguyen/posts/1",
+            "checkpointgames/posts/1",
+            "recovery/videos/1",
+            "groups/1/permalink/2/?next=/login/",
+        ] {
+            assert!(reject_blocked_target(post).is_ok(), "{post}");
+        }
     }
 
     #[test]

@@ -80,7 +80,8 @@ each as either:
 - `{"accounts": [{"label": ..., "entries": [...]}]}`: several accounts.
 
 `useragents.json` next to them maps labels to a user agent. At startup every account
-is checked live against Facebook; bad ones page the webhook. `SIGHUP` reloads config
+is checked live against Facebook; bad ones page the webhook, and those Facebook sent to a
+login or checkpoint page start in cooldown (a network error does not count). `SIGHUP` reloads config
 and cookies (`CookieJar::load_strict`: a malformed file or unreadable directory keeps the running jar;
 `inherit_state` keeps affinity, and cooldowns for accounts whose cookie is unchanged).
 
@@ -101,6 +102,11 @@ and cookies (`CookieJar::load_strict`: a malformed file or unreadable directory 
    `/story.php` hop before stopping) and at the hop leaving `/profile.php`
    (`leaves_profile_link`), reading `Location` instead of making Facebook render the
    target page (+90-500ms). Share-body fallback reads only until `</head>`.
+   Accounts are asked one at a time in `priority_order`, then guest once if that ends
+   within `SHARE_GUEST_DEADLINE` (5s) and no account landed on a group page (a private
+   group, which guests cannot see either). A login, checkpoint or recovery address, from the
+   redirect or the page's canonical link, is never the target: it penalizes the account
+   (`race::resolve_share`, same rules as a scrape) and the next one is asked.
 4. `url_clean::clean_path` strips tracking params (`fs`, `mibextid`, `rdid`, `share_url`, etc).
 5. Rewrites: `groups/<id>/?multi_permalinks=<post>` → group post,
    `<page>/photos/<slug>/<id>` → `photo.php?fbid=<id>`, `/videos/<id>` → `reel/<id>`,
@@ -237,7 +243,9 @@ everything fails, `final_error` reports a cookie account's `Parse` error first s
 parser bugs still reach the webhook.
 
 Accounts are penalized (cooldown + failure count toward the @everyone alert) only on
-account-level errors: `Checkpointed`, `RateLimited`, `LoginWall`. Losing a race is not
+account-level errors: `Checkpointed`, `RateLimited`, `LoginWall`. An account the share
+lookup already penalized is not counted again by the scrape of the same request
+(`fetch::PENALIZED_ACCOUNTS`). Losing a race is not
 evidence: private groups fail everywhere, slow-drips are transient, and "not a member
 of this group" is per-scope, which affinity already handles. Affinity keys are
 `groups/<id>` / `user/<name>` only; reels/watch/photo.php use priority order.
