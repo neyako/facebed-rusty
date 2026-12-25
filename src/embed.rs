@@ -38,10 +38,10 @@ fn enc_query(s: &str) -> String {
 }
 
 fn author_label(post: &ParsedPost) -> Cow<'_, str> {
-    post.display_handle().map_or_else(
-        || Cow::Borrowed(post.author_name.as_str()),
-        |handle| Cow::Owned(format!("{} (@{handle})", post.author_name)),
-    )
+    post.display_handle()
+        .map_or(Cow::Borrowed(post.author_name.as_str()), |handle| {
+            Cow::Owned(format!("{} (@{handle})", post.author_name))
+        })
 }
 
 /// oEmbed link the embed advertises to Discord. Discord reads
