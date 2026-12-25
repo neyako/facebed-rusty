@@ -1,10 +1,11 @@
 use crate::error::{FacebedError, FacebedResult};
+use crate::fetch::{is_guest, EarlyFetch, FetchedPage, JsonBlockText};
 use crate::jq;
-use crate::parsers::json_post::parse_fetched_post;
+use crate::parsers::json_post::{parse_comment_parent, parse_fetched_post};
 use crate::parsers::util::{
     author_avatar_in_node, author_handle_in_node, author_id_in_node, b64_decode_ascii,
-    human_format, images_from_post, thumbnail_in_node, val_str_at, value_matches_id,
-    video_link_in_node, videos_from_post,
+    contains_bytes, human_format, images_from_post, thumbnail_in_node, val_str_at,
+    value_matches_id, video_link_in_node, videos_from_post, JsonBlockScanner,
 };
 use crate::parsers::{banned_post, ParsedPost, ParserCtx, PostContext};
 use crate::url_clean::ensure_absolute;
@@ -47,17 +48,21 @@ fn candidate_comment_nodes(bloc: &Value) -> Vec<&Value> {
 }
 
 fn node_matches_id(node: &Value, comment_id: &str) -> bool {
+    let needle = format!("comment_id={comment_id}");
+    node_has_id(node, comment_id)
+        || jq::all(node, "url")
+            .into_iter()
+            .any(|url| url.as_str().is_some_and(|s| s.contains(&needle)))
+}
+
+/// The node is this very comment. A reply's URL names the comment it answers
+/// too, so a URL match alone does not prove that.
+fn node_has_id(node: &Value, comment_id: &str) -> bool {
     if node
         .get("legacy_fbid")
         .is_some_and(|v| value_matches_id(v, comment_id))
     {
         return true;
-    }
-    let needle = format!("comment_id={comment_id}");
-    for url_val in jq::all(node, "url") {
-        if url_val.as_str().is_some_and(|s| s.contains(&needle)) {
-            return true;
-        }
     }
     if let Some(id) = node.get("id").and_then(|v| v.as_str()) {
         if let Some(decoded) = b64_decode_ascii(id) {
@@ -69,9 +74,12 @@ fn node_matches_id(node: &Value, comment_id: &str) -> bool {
     false
 }
 
-fn find_comment_node<'a>(blocks: &'a [Value], comment_id: &str) -> Option<&'a Value> {
+fn find_comment_node<'a>(blocks: &'a [JsonBlockText], comment_id: &str) -> Option<&'a Value> {
     blocks
         .iter()
+        // Decoded blocks stay in memory, so decode only those with comments.
+        .filter(|b| b.text.contains("preferred_body"))
+        .filter_map(JsonBlockText::json)
         .flat_map(|b| candidate_comment_nodes(b))
         .find(|n| node_matches_id(n, comment_id))
 }
@@ -160,35 +168,111 @@ fn parsed_post_from_comment(
     })
 }
 
-pub(crate) async fn process(ctx: &ParserCtx, post_path: &str) -> FacebedResult<ParsedPost> {
+pub enum CommentRead {
+    Found(Box<ParsedPost>),
+    /// Deep replies and stale ids aren't server-rendered. The page still
+    /// carries the post, so the caller can embed that instead.
+    Missing(FetchedPage),
+}
+
+pub(crate) async fn process(ctx: &ParserCtx, post_path: &str) -> FacebedResult<CommentRead> {
     let comment_id = comment_id_in(post_path)
         .ok_or_else(|| FacebedError::parse("comment path without comment_id"))?;
-    let mut page = ctx.fetcher.fetch(post_path).await?;
-    let parent = parse_fetched_post(ctx, post_path, &page).ok();
-    let blocks = page.take_json_blocks();
-    let Some(node) = find_comment_node(&blocks, &comment_id) else {
-        // Deep replies / stale ids aren't server-rendered. NoData (not
-        // Parse) so routes falls back to the plain post embed. (ccn)
-        return Err(FacebedError::no_data(format!(
-            "comment {comment_id} not in server-rendered HTML (ccn)"
-        )));
+    // Only guest pages are known to carry the comment once, next to its post.
+    let page = if is_guest() {
+        let mut early = EarlyComment::new(post_path, &comment_id);
+        let read = ctx
+            .fetcher
+            .fetch_until_with(post_path, None, |bytes| early.try_complete(ctx, bytes));
+        match read.await? {
+            EarlyFetch::Early(post) => return Ok(CommentRead::Found(Box::new(post))),
+            EarlyFetch::Full(page) => page,
+        }
+    } else {
+        ctx.fetcher.fetch(post_path).await?
     };
+    let Some(node) = find_comment_node(page.json_block_texts(), &comment_id) else {
+        return Ok(CommentRead::Missing(page));
+    };
+    let parent = parse_fetched_post(ctx, post_path, &page).ok();
+    parse_comment(ctx, post_path, node, parent.as_ref())
+        .map(|post| CommentRead::Found(Box::new(post)))
+        .map_err(|e| match e {
+            FacebedError::Parse { message, .. } => {
+                FacebedError::parse_with(message, page.html.clone(), page.url.clone())
+            }
+            other => other,
+        })
+}
+
+fn parse_comment(
+    ctx: &ParserCtx,
+    post_path: &str,
+    node: &Value,
+    parent: Option<&ParsedPost>,
+) -> FacebedResult<ParsedPost> {
     if let Some(author_id) = node.get("author").and_then(author_id_in_node) {
         if ctx.is_banned(&author_id) {
             return Ok(banned_post(&ensure_absolute(post_path)));
         }
     }
-    parsed_post_from_comment(node, post_path, parent.as_ref()).map_err(|e| match e {
-        FacebedError::Parse { message, .. } => {
-            FacebedError::parse_with(message, page.html.clone(), page.url.clone())
+    parsed_post_from_comment(node, post_path, parent)
+}
+
+/// Early stop for a streaming comment page.
+///
+/// A guest page of a busy post is ~7.9 MB, but the comment and its post share
+/// one block at ~0.75 MB; the rest is other posts of the same author. The embed
+/// reads only that comment's node and the post's name, text and URL, so the
+/// read stops once a prefix yields the exact comment and the one story with the
+/// post's id. Otherwise it reads to the end like a plain fetch.
+struct EarlyComment<'a> {
+    post_path: &'a str,
+    comment_id: &'a str,
+    scanner: JsonBlockScanner,
+    tries_left: u8,
+}
+
+impl<'a> EarlyComment<'a> {
+    /// Prefix parses before the read just runs to the end.
+    const MAX_TRIES: u8 = 3;
+
+    fn new(post_path: &'a str, comment_id: &'a str) -> Self {
+        Self {
+            post_path,
+            comment_id,
+            scanner: JsonBlockScanner::default(),
+            tries_left: Self::MAX_TRIES,
         }
-        other => other,
-    })
+    }
+
+    fn try_complete(&mut self, ctx: &ParserCtx, prefix: &[u8]) -> Option<ParsedPost> {
+        if self.tries_left == 0 {
+            return None;
+        }
+        let mut comment_streamed = false;
+        self.scanner.drain_completed_blocks(prefix, |block| {
+            comment_streamed |= contains_bytes(block, self.comment_id.as_bytes())
+                && contains_bytes(block, b"preferred_body");
+        });
+        if !comment_streamed {
+            return None;
+        }
+        self.tries_left -= 1;
+        let html = String::from_utf8_lossy(prefix).into_owned();
+        let url = ensure_absolute(self.post_path);
+        let page = FetchedPage::from_html(url, html, self.post_path, true, false).ok()?;
+        let node = find_comment_node(page.json_block_texts(), self.comment_id)
+            .filter(|node| node_has_id(node, self.comment_id))?;
+        let (parent, _) = parse_comment_parent(ctx, self.post_path, &page)?;
+        parse_comment(ctx, self.post_path, node, Some(&parent)).ok()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parsers::fixtures;
     use serde_json::json;
 
     fn comment_block() -> Value {
@@ -258,7 +342,7 @@ mod tests {
 
     #[test]
     fn finds_comment_by_legacy_fbid() {
-        let blocks = vec![comment_block()];
+        let blocks = vec![JsonBlockText::new(comment_block().to_string())];
         let node = find_comment_node(&blocks, "111").unwrap();
         assert_eq!(
             node.pointer("/preferred_body/text")
@@ -269,7 +353,7 @@ mod tests {
 
     #[test]
     fn finds_comment_by_base64_id_when_no_legacy_fbid() {
-        let blocks = vec![comment_block()];
+        let blocks = vec![JsonBlockText::new(comment_block().to_string())];
         let node = find_comment_node(&blocks, "222").unwrap();
         assert_eq!(
             node.pointer("/preferred_body/text")
@@ -280,13 +364,13 @@ mod tests {
 
     #[test]
     fn missing_comment_returns_none() {
-        let blocks = vec![comment_block()];
+        let blocks = vec![JsonBlockText::new(comment_block().to_string())];
         assert!(find_comment_node(&blocks, "333").is_none());
     }
 
     #[test]
     fn extracts_parsed_post_fields_from_comment_node() {
-        let blocks = vec![comment_block()];
+        let blocks = vec![JsonBlockText::new(comment_block().to_string())];
         let node = find_comment_node(&blocks, "222").unwrap();
         let post = parsed_post_from_comment(node, "reel/999?comment_id=222", None).unwrap();
 
@@ -313,7 +397,7 @@ mod tests {
 
     #[test]
     fn text_only_comment_uses_feedback_url_and_reactions() {
-        let blocks = vec![comment_block()];
+        let blocks = vec![JsonBlockText::new(comment_block().to_string())];
         let node = find_comment_node(&blocks, "111").unwrap();
         let post = parsed_post_from_comment(node, "reel/999?comment_id=111", None).unwrap();
 
@@ -327,7 +411,7 @@ mod tests {
     #[test]
     fn comment_keeps_parent_post_as_context() {
         // Given
-        let blocks = vec![comment_block()];
+        let blocks = vec![JsonBlockText::new(comment_block().to_string())];
         let node = find_comment_node(&blocks, "111").unwrap();
         let parent = ParsedPost {
             author_name: "Parent Author".into(),
@@ -361,5 +445,77 @@ mod tests {
             post.context.as_ref().unwrap().url,
             "https://www.facebook.com/groups/example/posts/999"
         );
+    }
+
+    const POST: &str = "tintucvtv24/posts/1430839855918548";
+
+    fn script(block: &Value) -> String {
+        let json = block.to_string();
+        let len = json.len();
+        format!(
+            r#"<script type="application/json" data-content-len="{len}" data-sjs>{json}</script>"#
+        )
+    }
+
+    /// Stream `blocks` after a real post page. Returns the block after which
+    /// the read stopped, and what it stopped with.
+    fn stream(comment_id: &str, blocks: &[Value]) -> Option<(usize, String)> {
+        let ctx = fixtures::ctx();
+        let path = format!("{POST}?comment_id={comment_id}");
+        let mut early = EarlyComment::new(&path, comment_id);
+        let mut body = include_str!("fixtures/page_post.html").to_owned();
+        assert!(early.try_complete(&ctx, body.as_bytes()).is_none());
+        blocks.iter().enumerate().find_map(|(index, block)| {
+            let script = script(block);
+            body.push_str(&script[..script.len() / 2]);
+            assert!(early.try_complete(&ctx, body.as_bytes()).is_none());
+            body.push_str(&script[script.len() / 2..]);
+            early
+                .try_complete(&ctx, body.as_bytes())
+                .map(|post| (index, format!("{post:?}")))
+        })
+    }
+
+    #[test]
+    fn stops_at_the_comment_with_what_the_whole_page_gives() {
+        let other = json!({"feed": "x".repeat(50_000)});
+        let blocks = [other.clone(), comment_block(), other];
+        let (stopped_after, early) = stream("111", &blocks).unwrap();
+        assert_eq!(stopped_after, 1);
+
+        let path = format!("{POST}?comment_id=111");
+        let scripts: String = blocks.iter().map(script).collect();
+        let html = include_str!("fixtures/page_post.html").to_owned() + &scripts;
+        let page = fixtures::page(html, &path).unwrap();
+        let node = find_comment_node(page.json_block_texts(), "111").unwrap();
+        let parent = parse_fetched_post(&fixtures::ctx(), &path, &page).unwrap();
+        let full = parse_comment(&fixtures::ctx(), &path, node, Some(&parent)).unwrap();
+        assert_eq!(full.context.as_ref().unwrap().author_name, "VTV24");
+        assert_eq!(early, format!("{full:?}"));
+    }
+
+    #[test]
+    fn reads_on_when_only_a_reply_names_the_comment() {
+        let reply = json!({"comments": {"edges": [{"node": {
+            "legacy_fbid": "555",
+            "author": {"name": "Carol", "id": "44"},
+            "preferred_body": {"text": "a reply"},
+            "feedback": {"url": "https://www.facebook.com/x?comment_id=111&reply_comment_id=555"}
+        }}]}});
+        assert!(stream("111", std::slice::from_ref(&reply)).is_none());
+        assert!(stream("333", &[comment_block()]).is_none());
+        // Prefix parses are bounded: past the limit it reads to the end.
+        let mut blocks = vec![reply; usize::from(EarlyComment::MAX_TRIES)];
+        blocks.push(comment_block());
+        assert!(stream("111", &blocks).is_none());
+    }
+
+    #[test]
+    fn reads_on_when_the_post_is_not_on_the_page() {
+        let ctx = fixtures::ctx();
+        let path = "reel/999?comment_id=111";
+        let mut early = EarlyComment::new(path, "111");
+        let body = script(&comment_block());
+        assert!(early.try_complete(&ctx, body.as_bytes()).is_none());
     }
 }

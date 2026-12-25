@@ -113,8 +113,9 @@ and cookies (`CookieJar::load_strict`: a malformed file or unreadable directory 
    `reel/<a>/<b>` → `reel/<b>` (query strings preserved).
 6. Dispatch, in order:
    - `type=3` query → `photocom`
-   - `comment_id` query → `comment`; on NoData `(ccn)` the comment params are
-     stripped and the path re-dispatched (post embed instead of error C)
+   - `comment_id` query → `comment`; if the page lacks the comment `(ccn)`, the
+     comment params are stripped and the post is embedded instead: from the page
+     already read when it can be (see `comment` below), else by re-dispatching
    - `^/?stories/\d+/[A-Za-z0-9=_-]+` → `stories`
    - `^/?reel/[0-9]+` → `reels`
    - `^/*photo(\.php)*/*$` → `single_photo`
@@ -137,8 +138,8 @@ and cookies (`CookieJar::load_strict`: a malformed file or unreadable directory 
 ### Parsers
 
 Each parser module exposes an async `process(ctx, post_path) -> FacebedResult<ParsedPost>`
-(or `json_post::process_draft`) called from `routes::run_parser`. It fetches with
-`ctx.fetcher.fetch(post_path)` (or streaming early-stop for posts and reels) and hands
+(or `json_post::process_draft`, `comment::CommentRead`) called from `routes::run_parser`. It fetches with
+`ctx.fetcher.fetch(post_path)` (or streaming early-stop for posts, reels and guest comments) and hands
 the `FetchedPage` to a sync parse function (`parse_page`, `parse_reel`, `parse_fetched_post`)
 that tests call directly. Parsing uses `get_json_blocks` + `jq::first/all/has` to drill
 into FB's JSON blobs.
@@ -156,7 +157,7 @@ into FB's JSON blobs.
 - **`reels`** (`reels.rs`) — short-form video. `select_content_node` matches `creation_story` with `short_form_video_context` OR `videoDeliveryResponseFragment` (modern field) OR `videoDeliveryLegacyFields` OR `playable_url`. On a page read without cookies the story's `id` is base64, so for guests only `select_guest_story` then matches `creation_story.short_form_video_context.playback_video.id` against the requested reel. Owner-with-name found by scanning every block (the rich owner lives in a different block from `creation_story`). Stops reading early (`EarlyReel` via `fetch_until_with`): FB generates the ~3.2 MB page while streaming it, and everything the embed reads lands in the first ~40% (~1.3s) of a ~1.8s read. Once the target's reaction block has streamed, each further block about the reel re-parses the prefix, and the read stops only when `parse_reel` succeeds with reactions, date, thumbnail and avatar all filled; otherwise it reads to the end. Matched the full-page result on 18/18 prod reels (2026-12-03). The earlier byte-marker scanner (removed 2026-08-29) stopped on markers alone and a failed parse cost a second full fetch; this one never refetches.
 - **`video_watch`** (`video_watch.rs`) — `/watch` and `<page>/videos/<id>` URLs. Target-bound video, owner, thumbnail, and timestamp extraction; the author handle comes from a node with the owner's id that links to the profile (the story's actor), so `profile.php` is asked only when the page has none; generic-watch-feed canonical link → `NoData`.
 - **`stories`** (`stories.rs`) — Searches blocks for `unified_stories_with_notes.edges[].node`, preferring the bucket matching the URL's `<author_id>/<media_id>`, and pulls `playable_url` (video) or `image.uri` (photo) from `attachments[0].media`. Owner from `bucket.owner.name`. Expired or login-walled story → `NoData` (24h auto-expiry).
-- **`comment`** (`comment.rs`) — `?comment_id=` permalinks. Finds the comment node by `legacy_fbid`, `comment_id=` inside url fields, or base64-decoding node `id` (`comment:<post>_<id>`). Author rendered as `Name (💬)`; media via the shared `images_from_post`/`video_link_in_node` probes. Comment not server-rendered → `NoData` `(ccn)` and routes re-dispatches the stripped path.
+- **`comment`** (`comment.rs`) — `?comment_id=` permalinks. Finds the comment node by `legacy_fbid`, `comment_id=` inside url fields, or base64-decoding node `id` (`comment:<post>_<id>`). Author rendered as `Name (💬)`; media via the shared `images_from_post`/`video_link_in_node` probes. Guest reads stop early (`EarlyComment` via `fetch_until_with`): a busy post's page is ~7.9 MB, but the comment and its post share one block at ~0.75 MB, and the rest is the author's other posts. Once a block with the comment has streamed, the prefix is parsed (at most 3 times), and the read stops only when it yields that exact comment and exactly one story with the post's id; otherwise it reads to the end, and it never refetches. Every stop matched the full-page result: 554 comment and page pairs from 8 saved guest pages of three posts (2026-12-25). Cookie reads take the whole page, since no logged-in page has been measured. Comment not server-rendered (deep reply, stale id) → for a post, `json_post::parse_comment_parent` embeds it from the same page, for any identity; reels, videos and photos, and pages where the post's id matches no story or several, are read again through the stripped path.
 
 ### Video URL extraction (parsers/util.rs::video_link_in_node)
 

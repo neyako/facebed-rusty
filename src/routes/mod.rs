@@ -10,8 +10,9 @@ use crate::embed::{
 use crate::error::FacebedError;
 use crate::fetch::PENALIZED_ACCOUNTS;
 use crate::notifier::Notifier;
+use crate::parsers::comment::{self, CommentRead};
 use crate::parsers::{
-    comment, json_post, photocom, reels, single_photo, stories, video_watch, ParsedPost, ParserCtx,
+    json_post, photocom, reels, single_photo, stories, video_watch, ParsedPost, ParserCtx,
 };
 use crate::url_clean;
 use activity::{activity_status, user_activity_status};
@@ -728,25 +729,38 @@ async fn run_parser(
             .await
             .map(with_lookup),
         ParserKind::Stories => stories::process(&state.ctx, path).await.map(with_lookup),
-        ParserKind::Comment => match comment::process(&state.ctx, path).await {
-            Ok(post) => Ok(with_lookup(post)),
-            Err(FacebedError::NoData(reason)) => {
+        ParserKind::Comment => {
+            // Scoped: a parsed page is not `Send`, so it cannot live across
+            // the second read.
+            let (stripped, fallback) = {
+                let page = match comment::process(&state.ctx, path).await? {
+                    CommentRead::Found(post) => return Ok(with_lookup(*post)),
+                    CommentRead::Missing(page) => page,
+                };
                 // Comment absent from SSR HTML — embed the underlying post
                 // instead of erroring with C.
                 let stripped = strip_comment_id(path);
                 let Some(fallback) = select_kind(&stripped) else {
-                    return Err(FacebedError::no_data(reason));
+                    return Err(FacebedError::no_data(format!(
+                        "comment not in server-rendered HTML for {path} (ccn)"
+                    )));
                 };
                 debug!(
                     path = %stripped,
                     kind = ?fallback,
-                    %reason,
-                    "comment not found; falling back to post embed"
+                    "comment not in server-rendered HTML; falling back to post embed (ccn)"
                 );
-                Box::pin(run_parser(state, &stripped, fallback)).await
-            }
-            Err(e) => Err(e),
-        },
+                if matches!(fallback, ParserKind::JsonPost) {
+                    if let Some(post) =
+                        json_post::parse_comment_parent(&state.ctx, &stripped, &page)
+                    {
+                        return Ok(post);
+                    }
+                }
+                (stripped, fallback)
+            };
+            Box::pin(run_parser(state, &stripped, fallback)).await
+        }
     }
 }
 
