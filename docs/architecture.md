@@ -12,7 +12,8 @@ src/
   crawler.rs              UA regex: bots get embeds, humans get 301
   embed.rs                OpenGraph HTML output (full / reel / oversized / error / timeout / redirect)
   embed_cache.rs          90s cache of rendered embeds, Activity posts, resolved share links
-                          (15s while a cut-short photo grid still lacks photos)
+                          (15s while a cut-short photo grid still lacks photos), and
+                          20s of posts no account could see
   ttl_map.rs              TtlMap: the bounded expiring map behind every cache
   markdown.rs             group-post Markdown tokenizer shared by embed.rs and activity.rs
   activity.rs             Mastodon-style Activity JSON Discord reads for rich embeds
@@ -107,7 +108,8 @@ and cookies (`CookieJar::load_strict`: a malformed file or unreadable directory 
    group, which guests cannot see either). A login, checkpoint or recovery address, from the
    redirect or the page's canonical link, is never the target: it penalizes the account
    (`race::resolve_share`, same rules as a scrape) and the next one is asked.
-4. `url_clean::clean_path` strips tracking params (`fs`, `mibextid`, `rdid`, `share_url`, etc).
+4. `url_clean::clean_path` strips tracking params (`fs`, `mibextid`, `rdid`, `share_url`,
+   `fbclid`, `utm_*`, etc). `locale` stays: it changes the page language.
 5. Rewrites: `groups/<id>/?multi_permalinks=<post>` → group post,
    `<page>/photos/<slug>/<id>` → `photo.php?fbid=<id>`, `/videos/<id>` → `reel/<id>`,
    `reel/<a>/<b>` → `reel/<b>` (query strings preserved).
@@ -123,7 +125,8 @@ and cookies (`CookieJar::load_strict`: a malformed file or unreadable directory 
    - `is_facebook_url()` (groups/permalink/story/posts/photo) → `json_post`
    - else → error embed code `C`
 7. `process`: rendered embeds are cached 90s and concurrent requests for the same
-   cache key coalesce via `pending_embeds`; at most `MAX_INFLIGHT_FETCHES` (16)
+   cache key coalesce via `pending_embeds` (the key ignores a trailing slash, the
+   fetched URL keeps it); at most `MAX_INFLIGHT_FETCHES` (16)
    scrapes run at once, the rest get a fast 503. The scrape races accounts
    (see Multi-cookie below) under an 8.5s budget (`DISCORD_RESPONSE_BUDGET`, Discord
    gives up at ~10s); past it the timeout embed `[T]` is returned.
@@ -267,6 +270,15 @@ now load for guests there (see Login-wall detection). Not re-tested from the US.
 rescues posts whose author blocked our account or a dead cookie. When
 everything fails, `error_to_report` reports a cookie account's `Parse` error first so
 parser bugs still reach the webhook.
+
+A post every identity answered for and none could see (`NoData` from accounts, `NoData`
+or a login wall from guest) is remembered for 20s (`FAILURE_TTL`) in `race_identities`,
+so the embed and Activity routes both skip a repeat race. Not remembered, because a
+retry could succeed: blocked accounts, `Http` and `Parse` errors (so repeated parser
+bugs still page the webhook), attempts of 4.5s or more (likely cut reads), a race that
+ran out of time before trying every identity, and a guest-only login wall. Two limits:
+a Facebook 5xx page with no post in it parses as `NoData`, so it is remembered too, and
+a `SIGHUP` cookie reload does not clear the entry.
 
 Accounts are penalized (cooldown + failure count toward the @everyone alert) only on
 account-level errors: `Checkpointed`, `RateLimited`, `LoginWall`. An account the share

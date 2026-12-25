@@ -5,13 +5,16 @@ const FB_BASE: &str = "https://www.facebook.com";
 /// Query keys we strip from any URL before fetching. Mobile/sharing junk.
 fn is_drop_key(key: &str) -> bool {
     key.starts_with("__cft__")
+        || key.starts_with("utm_")
         || matches!(
             key,
             "fs" | "mibextid"
                 | "rdid"
                 | "share_url"
                 | "paipv"
+                | "_rdc"
                 | "_rdr"
+                | "fbclid"
                 | "eav"
                 | "refsrc"
                 | "_ft_"
@@ -60,6 +63,12 @@ pub fn filter_query(input: &str, keep: impl Fn(&str) -> bool) -> Option<String> 
 /// Accepts an absolute facebook URL, a path with query, or a bare path.
 pub fn clean_path(input: &str) -> String {
     filter_query(input, |k| !is_drop_key(k)).unwrap_or_else(|| strip_prefix(input).to_owned())
+}
+
+/// Cache identity of a cleaned path: `x/posts/1/?a=b` and `x/posts/1?a=b` are
+/// one post. Only a key: the URL fetched keeps its slash.
+pub fn cache_path(path: &str) -> String {
+    path.replacen("/?", "?", 1).trim_matches('/').to_owned()
 }
 
 pub fn ensure_absolute(input: &str) -> String {
@@ -121,6 +130,24 @@ mod tests {
     fn strips_tracking() {
         let cleaned = clean_path("reel/4021106584686167/?fs=e&mibextid=wwXIfr&rdid=fNtJxhQSQmj6KME6&share_url=https%3A%2F%2Fwww.facebook.com%2Fshare%2Fr%2F18gjrJPZqj%2F");
         assert_eq!(cleaned, "reel/4021106584686167/");
+    }
+
+    #[test]
+    fn link_variants_share_a_cache_path() {
+        let key = |input: &str| cache_path(&clean_path(input));
+        for variant in [
+            "",
+            "/",
+            "?fbclid=x",
+            "/?utm_source=x&utm_medium=y",
+            "?_rdc=1&_rdr",
+        ] {
+            assert_eq!(key(&format!("page/posts/1{variant}")), "page/posts/1");
+        }
+        assert_eq!(key("story.php/?id=1"), key("story.php?id=1"));
+        // Different content or page language stays apart.
+        assert_ne!(key("page/posts/1?comment_id=2"), key("page/posts/1"));
+        assert_ne!(key("page/posts/1?locale=vi_VN"), key("page/posts/1"));
     }
 
     #[test]

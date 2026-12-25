@@ -4,8 +4,9 @@ use super::dispatch::{scope_key, ParserKind};
 use super::{run_parser, AppState, DISCORD_RESPONSE_BUDGET};
 use crate::cookies::NOTIFY_FAILURE_THRESHOLD;
 use crate::error::{FacebedError, FacebedResult};
-use crate::fetch::{ACCOUNT_OVERRIDE, PENALIZED_ACCOUNTS};
+use crate::fetch::{ACCOUNT_OVERRIDE, PARTIAL_STREAM_DEADLINE, PENALIZED_ACCOUNTS};
 use crate::parsers::{photo_set, ParsedPost};
+use crate::url_clean;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
@@ -136,6 +137,12 @@ pub(super) async fn scrape_with_accounts_raw(
 /// limit, login wall. Losing a race is not evidence: private groups fail
 /// everywhere, slow-drips are transient, and "not a member of this group" is
 /// per-scope, which affinity (set for the winner) already handles.
+///
+/// When every identity answered and none could see the post, that verdict is
+/// kept for [`crate::embed_cache::FAILURE_TTL`] so pasting the link again does
+/// not repeat the race. Anything a retry could fix is not kept: blocked
+/// accounts, network and parser errors, reads slow enough to have been cut,
+/// identities there was no time to try.
 async fn race_identities<T, F, Fut>(
     state: &AppState,
     path: &str,
@@ -150,6 +157,13 @@ where
     Fut: std::future::Future<Output = Result<T, FacebedError>> + Send + 'static,
 {
     use tokio::time::Instant as TokioInstant;
+    let cache_path = url_clean::cache_path(path);
+    if let Ok(mut cache) = state.embed_cache.lock() {
+        if let Some(reason) = cache.get_failure(&cache_path, Instant::now()) {
+            debug!(path = %path, "reusing recent no-data result");
+            return Err(FacebedError::NoData(reason));
+        }
+    }
     let deadline = crate::fetch::RESPONSE_DEADLINE
         .try_with(|deadline| *deadline)
         .unwrap_or_else(|_| Instant::now() + DISCORD_RESPONSE_BUDGET);
@@ -200,6 +214,7 @@ where
     let mut hedge_at = race_started + ACCOUNT_HEDGE_AFTER;
     let mut failed: Option<(Option<usize>, FacebedError)> = None;
     let mut penalized = PENALIZED_ACCOUNTS.try_with(Vec::clone).unwrap_or_default();
+    let mut unseen_by_all = true;
 
     loop {
         let cooled = |i: usize| state.ctx.fetcher.cookies().load().in_cooldown(i);
@@ -216,6 +231,7 @@ where
                 let Some(joined) = joined else { break };
                 let Ok((identity, elapsed, result)) = joined else {
                     warn!(path = %path, "scrape attempt aborted");
+                    unseen_by_all = false;
                     continue;
                 };
                 let Some(result) = result else {
@@ -270,6 +286,11 @@ where
                                 penalize_account(state, account, &e);
                             }
                         }
+                        unseen_by_all &= match &e {
+                            FacebedError::NoData(_) => elapsed < PARTIAL_STREAM_DEADLINE,
+                            FacebedError::LoginWall(_) => identity.is_none(),
+                            _ => false,
+                        };
                         solo_hedge = false;
                         if !is_retryable(&e) {
                             queue.clear();
@@ -279,9 +300,13 @@ where
                         let next = queue.pop_front().or_else(|| {
                             std::mem::take(&mut guest_fallback).then_some(None)
                         });
-                        if let Some(next) = next.filter(|_| TokioInstant::now() <= last_start) {
-                            spawn(&mut tasks, next, None);
-                            hedge_at = TokioInstant::now() + ACCOUNT_HEDGE_AFTER;
+                        if let Some(next) = next {
+                            if TokioInstant::now() <= last_start {
+                                spawn(&mut tasks, next, None);
+                                hedge_at = TokioInstant::now() + ACCOUNT_HEDGE_AFTER;
+                            } else {
+                                unseen_by_all = false;
+                            }
                         }
                     }
                 }
@@ -316,6 +341,11 @@ where
         race_ms = race_started.elapsed().as_millis(),
         "embed render failed"
     );
+    if let (true, FacebedError::NoData(reason)) = (unseen_by_all, &err) {
+        if let Ok(mut cache) = state.embed_cache.lock() {
+            cache.insert_failure(cache_path, reason.clone(), Instant::now());
+        }
+    }
     Err(err)
 }
 
@@ -695,6 +725,82 @@ mod tests {
     async fn hedge_dropped_after_every_other_attempt_failed_restarts() {
         let tried = [Some(0), Some(1), None, Some(1)];
         assert_eq!(hedge_over_page_budget(3500).await, tried);
+    }
+
+    /// Races `order` with every identity failing after `delay_ms`,
+    /// twice, the second time with a trailing slash; returns how many attempts
+    /// the repeat made and both errors.
+    async fn attempts_on_repeat(
+        delay_ms: u64,
+        order: &[Option<usize>],
+        failure: impl Fn(Option<usize>) -> FacebedError,
+    ) -> (usize, [FacebedError; 2]) {
+        let state = test_state();
+        let calls = std::cell::Cell::new(0);
+        let race = |path: &'static str| {
+            let attempt = |identity| {
+                calls.set(calls.get() + 1);
+                let error = failure(identity);
+                async move {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    Err::<ParsedPost, _>(error)
+                }
+            };
+            let order = order.to_vec();
+            // The paused clock runs ahead of the real one the default uses.
+            let deadline = tokio::time::Instant::now().into_std() + DISCORD_RESPONSE_BUDGET;
+            crate::fetch::RESPONSE_DEADLINE.scope(
+                deadline,
+                super::race_identities(&state, path, ParserKind::JsonPost, None, order, attempt),
+            )
+        };
+        let first = race("page/posts/1").await.unwrap_err();
+        let before = calls.replace(0);
+        assert!(before > 0);
+        let second = race("page/posts/1/").await.unwrap_err();
+        (calls.get(), [first, second])
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn post_unseen_by_every_identity_is_not_raced_again() {
+        let (repeat, errors) =
+            attempts_on_repeat(700, &[Some(0), Some(1)], |identity| match identity {
+                Some(_) => FacebedError::no_data("private"),
+                None => FacebedError::LoginWall("guest".into()),
+            })
+            .await;
+        assert_eq!(repeat, 0);
+        assert_eq!(errors[0].to_string(), errors[1].to_string());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failures_a_retry_could_fix_are_raced_again() {
+        let accounts = [Some(0), Some(1)];
+        // The other account and guest have no data, so the reported error is
+        // often NoData even though account 0 never got to look.
+        let blocked: [fn() -> FacebedError; 4] = [
+            || FacebedError::rate_limited(None),
+            FacebedError::checkpointed,
+            || FacebedError::LoginWall("cookie".into()),
+            || FacebedError::parse("bug"),
+        ];
+        for blocked in blocked {
+            let (repeat, _) = attempts_on_repeat(700, &accounts, |identity| match identity {
+                Some(0) => blocked(),
+                _ => FacebedError::no_data("private"),
+            })
+            .await;
+            assert_eq!(repeat, 3, "{}", blocked());
+        }
+        // Guest-only: nothing but the wall, which may be about our address.
+        let wall = |_| FacebedError::LoginWall("guest".into());
+        assert_eq!(attempts_on_repeat(700, &[None], wall).await.0, 1);
+        let no_data = |_| FacebedError::no_data("empty");
+        // Slow enough to be a cut read.
+        assert_eq!(attempts_on_repeat(4600, &[None], no_data).await.0, 1);
+        // Out of time after three 2s attempts: account 3 and guest never ran.
+        let many = [Some(0), Some(1), Some(2), Some(3)];
+        assert_eq!(attempts_on_repeat(2000, &many, no_data).await.0, 3);
     }
 
     #[test]
