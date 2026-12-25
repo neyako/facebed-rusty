@@ -165,7 +165,8 @@ that tests call directly. Parsing uses `FetchedPage::json_block_texts` +
   counts as a login wall). The same URL usually works a moment later, so
   `read_past_shell` reads it once more as the same identity, capped at 3s and only with
   4s of budget left. A second shell, or a second read that fails, gives the first
-  error. Pages without those tags and group posts are read once.
+  error. Pages without those tags, group posts and reads with a cookie (where the shell
+  probably means the cookie is dead) are read once.
   A post page renders at most five photos of a grid (`all_subattachments.count` > nodes);
   `Story` keeps its `mediaset_token` and `count` as `ParsedPost::photo_set`, and after
   the race `photo_set::fetch_photos` reads `/media/set/?set=<token>&type=3` until the

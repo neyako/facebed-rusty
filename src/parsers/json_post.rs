@@ -1,7 +1,7 @@
 use crate::error::{FacebedError, FacebedResult};
 use crate::fetch::{
-    check_or_raise, FetchedPage, JsonBlockText, CANONICAL_LINK_SEL, OG_TITLE_SEL, OG_URL_SEL,
-    PARTIAL_STREAM_DEADLINE, RESPONSE_DEADLINE,
+    check_or_raise, is_guest, FetchedPage, JsonBlockText, CANONICAL_LINK_SEL, OG_TITLE_SEL,
+    OG_URL_SEL, PARTIAL_STREAM_DEADLINE, RESPONSE_DEADLINE,
 };
 use crate::jq::{self, Tree};
 use crate::parsers::util::{
@@ -79,9 +79,11 @@ pub(crate) async fn process_draft(
     Ok((draft.post, draft.unresolved_author_id))
 }
 
-/// Read a post, once more if Facebook answered with an empty shell of a public
-/// one. To guests it does so at random; the same URL usually works a moment
-/// later. A second read that fails or is slow leaves the first page's error.
+/// Read a post, once more if Facebook answered a guest with an empty shell of a
+/// public one. It does so at random; the same URL usually works a moment later.
+/// A second read that fails or is slow leaves the first page's error. An account
+/// that gets the shell probably has a dead cookie. A second read that worked would
+/// count it as healthy, so its first page fails and the next account is tried.
 async fn read_past_shell<F, Fut>(post_path: &str, read: F) -> FacebedResult<FetchedPage>
 where
     F: Fn() -> Fut,
@@ -96,7 +98,7 @@ where
                 Instant::now() + SHELL_RETRY_MIN_REMAINING <= Instant::from_std(*deadline)
             })
             .unwrap_or(true);
-        if !in_time || !is_public_shell(post_path, &page) {
+        if !is_guest() || !in_time || !is_public_shell(post_path, &page) {
             return checked.map(|()| page);
         }
         checked.err().unwrap_or_else(|| empty_shell(post_path))
@@ -583,7 +585,7 @@ mod tests {
         should_try_partial_fetch, PostBlockScanner,
     };
     use crate::error::{FacebedError, FacebedResult};
-    use crate::fetch::{FetchedPage, JsonBlockText, RESPONSE_DEADLINE};
+    use crate::fetch::{FetchedPage, JsonBlockText, ACCOUNT_OVERRIDE, RESPONSE_DEADLINE};
     use crate::parsers::fixtures;
     use scraper::Html;
     use serde_json::json;
@@ -607,6 +609,7 @@ mod tests {
     /// Run `read_past_shell` over scripted reads of 500ms each with `budget`
     /// left. Returns whether it got the post, the read count and the time taken.
     async fn read_script(
+        account: Option<usize>,
         path: &str,
         budget: Duration,
         script: &[Read],
@@ -616,24 +619,27 @@ mod tests {
         let result = RESPONSE_DEADLINE
             .scope(
                 (started + budget).into_std(),
-                read_past_shell(path, || {
-                    let read = &script[reads.replace(reads.get() + 1)];
-                    async move {
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                        let html = match read {
-                            Read::Page(html) => (*html).to_owned(),
-                            Read::RateLimited => return Err(FacebedError::rate_limited(None)),
-                            Read::Hangs => std::future::pending().await,
-                        };
-                        Ok(FetchedPage::parse(
-                            path.to_owned(),
-                            html,
-                            path,
-                            false,
-                            false,
-                        ))
-                    }
-                }),
+                ACCOUNT_OVERRIDE.scope(
+                    account,
+                    read_past_shell(path, || {
+                        let read = &script[reads.replace(reads.get() + 1)];
+                        async move {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            let html = match read {
+                                Read::Page(html) => (*html).to_owned(),
+                                Read::RateLimited => return Err(FacebedError::rate_limited(None)),
+                                Read::Hangs => std::future::pending().await,
+                            };
+                            Ok(FetchedPage::parse(
+                                path.to_owned(),
+                                html,
+                                path,
+                                false,
+                                false,
+                            ))
+                        }
+                    }),
+                ),
             )
             .await;
         (
@@ -648,16 +654,16 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn public_shell_is_read_again() {
         let script = [Read::Page(SHELL_HTML), Read::Page(POST_HTML)];
-        let (result, reads, _) = read_script(PAGE_POST, FULL_BUDGET, &script).await;
+        let (result, reads, _) = read_script(None, PAGE_POST, FULL_BUDGET, &script).await;
         assert!(result.unwrap());
         assert_eq!(reads, 2);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn post_is_read_once() {
-        let script = [Read::Page(POST_HTML)];
-        let (result, reads, _) = read_script(PAGE_POST, FULL_BUDGET, &script).await;
-        assert!(result.unwrap());
+    async fn shell_counts_against_an_account_at_once() {
+        let script = [Read::Page(SHELL_HTML)];
+        let (result, reads, _) = read_script(Some(0), PAGE_POST, FULL_BUDGET, &script).await;
+        assert!(matches!(result, Err(FacebedError::LoginWall(_))));
         assert_eq!(reads, 1);
     }
 
@@ -669,7 +675,7 @@ mod tests {
             (Read::Hangs, 3500),
         ] {
             let script = [Read::Page(SHELL_HTML), second];
-            let (result, reads, took) = read_script(PAGE_POST, FULL_BUDGET, &script).await;
+            let (result, reads, took) = read_script(None, PAGE_POST, FULL_BUDGET, &script).await;
             assert!(matches!(result, Err(FacebedError::LoginWall(_))));
             assert_eq!(reads, 2);
             assert!(took <= Duration::from_millis(max_ms + 10), "{took:?}");
@@ -677,14 +683,15 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn shell_is_not_read_again_without_a_named_page_post_or_time() {
+    async fn only_the_shell_of_a_named_page_post_is_read_again_and_only_in_time() {
         for (path, budget_ms, html) in [
+            (PAGE_POST, 8500, POST_HTML),
             (PAGE_POST, 8500, NAMELESS_SHELL_HTML),
             ("groups/1/posts/2/", 8500, SHELL_HTML),
             (PAGE_POST, 4400, SHELL_HTML),
         ] {
             let budget = Duration::from_millis(budget_ms);
-            let (_, reads, _) = read_script(path, budget, &[Read::Page(html)]).await;
+            let (_, reads, _) = read_script(None, path, budget, &[Read::Page(html)]).await;
             assert_eq!(reads, 1, "{path} {budget_ms}");
         }
     }
